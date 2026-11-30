@@ -55,6 +55,21 @@ WITNESS_PRIVATE_KEY="$(cat ./my-witness/private-key.b64)" \
 
 A self-hosted RiskRouter stack has it built in: `docker compose ... --profile witness up -d`.
 
+## 3. Compare views with other witnesses (gossip)
+
+A log that showed one history to you and another to a second witness could fool each of you alone. Name the
+witnesses you trust to compare with, each with the key it publishes at its own `/public-key.json`:
+
+```json
+"peers": [{ "url": "https://witness.example.org", "witness_id": "…", "public_key": { "kty": "EC", "crv": "P-256", "x": "…", "y": "…" } }]
+```
+
+(`WITNESS_PEERS` as JSON for the Worker.) In each round, after co-signing, the witness reads each peer's latest
+cosignature of every log it follows. It believes nothing a peer says that the peer did not sign with that key, nor any
+head the log did not sign. The same size with another root, or a larger head the log cannot prove extends the smaller,
+is a split view: it raises the alarm, keeps both log-signed heads, and stops co-signing that log. The comparison is
+served at `/gossip/<log>.json`. Peers are read only in the witness's own round, never because someone asked.
+
 `run` without `--every` does one round and exits 0 when all is well, 2 when an alarm stands for any
 log, and 1 when no log could be co-signed.
 

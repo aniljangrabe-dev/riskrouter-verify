@@ -20,6 +20,8 @@
  *   WITNESS_NAME         who runs this witness, as it should be shown
  *   WITNESS_LOGS         optional JSON array of logs: [{ "id", "api", "keys": [...] }]
  *   FOLLOW_REGISTRY      optional URL of a registry, e.g. https://riskrouter.eu/registry.json
+ *   WITNESS_PEERS        optional JSON array of peer witnesses to compare views with:
+ *                        [{ "url", "witness_id", "public_key" }], copied from each peer's own /public-key.json
  */
 import { runWitness, loadSigner, serveRequest } from './core.mjs';
 
@@ -52,6 +54,7 @@ export async function round(env, { fetchImpl = fetch, now } = {}) {
   const results = await runWitness({
     configured: configuredLogs(env),
     registryUrl: env.FOLLOW_REGISTRY || null,
+    peers: env.WITNESS_PEERS ? JSON.parse(env.WITNESS_PEERS) : [],
     fetchImpl,
     store: kvStore(env.WITNESS_STATE),
     signer,

@@ -760,6 +760,516 @@
     "fixed_at": "2026-10-20T09:00:00Z",
     "previous_record_id": "data-credit-train-v6"
    }
+  },
+  {
+   "kind": "ai.inference",
+   "title": "Inference committed",
+   "when": "At each model call whose answer you may have to account for: the commitment is a few hashes, taken as the answer is returned, and the proof (re-execution, a hardware attestation or a zero-knowledge proof) can follow later.",
+   "fields": [
+    {
+     "name": "system_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the AI system.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "model_digest",
+     "type": "digest",
+     "required": true,
+     "description": "SHA-256 over the model's weight files, computed once per model version (riskrouter-inference-model|1, docs/verifiable-inference.md). The weights never leave you.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "input_digest",
+     "type": "digest",
+     "required": true,
+     "description": "SHA-256 of the exact input bytes the model received, prompt and context included. The input never leaves you.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "output_digest",
+     "type": "digest",
+     "required": true,
+     "description": "SHA-256 of the exact output bytes the model returned.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "decoding",
+     "type": "string",
+     "max_length": 200,
+     "required": true,
+     "description": "What re-running needs to reproduce the output: runtime and version, temperature, seed, maximum tokens.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "attestation_kind",
+     "type": "enum",
+     "values": [
+      "none",
+      "nvidia-cc-gpu",
+      "amd-sev-snp",
+      "intel-tdx",
+      "other"
+     ],
+     "required": true,
+     "description": "The confidential-computing attestation taken for this call, if any.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "attestation_nonce",
+     "type": "digest",
+     "required": false,
+     "description": "The nonce the attestation was requested with: riskrouter-inference-nonce|1 over the model and input digests, so the attestation is tied to this call and cannot be reused for another.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "attestation_digest",
+     "type": "digest",
+     "required": false,
+     "description": "SHA-256 of the attestation report or token exactly as the hardware's verifier returned it. Keep the token itself with the record.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "proof_system",
+     "type": "string",
+     "max_length": 80,
+     "required": false,
+     "description": "If a zero-knowledge or other proof of this inference was produced, the system that produced it (its name and version).",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "proof_digest",
+     "type": "digest",
+     "required": false,
+     "description": "SHA-256 of that proof file. Checking the proof is the proof system's own verifier's work, never RiskRouter's.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "answered_at",
+     "type": "timestamp",
+     "required": true,
+     "description": "When the answer was returned, UTC.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    }
+   ],
+   "example": {
+    "pack": "ai-act",
+    "pack_version": 1,
+    "kind": "ai.inference",
+    "record_id": "inf-2026-0004417",
+    "system_ref": "claims-assistant",
+    "model_digest": "3f2a9c0e7b1d4a6f8e2c5b9d0a7f3e1c6b4d8a2f0e9c7b5d3a1f8e6c4b2d0a97",
+    "input_digest": "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b1a0f9e8d",
+    "output_digest": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
+    "decoding": "vllm 0.6.3; temperature 0; seed 7; max_tokens 512",
+    "attestation_kind": "nvidia-cc-gpu",
+    "attestation_nonce": "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00",
+    "attestation_digest": "5d41402abc4b2a76b9719d911017c592ae0b6f1d2c3e4f5a6b7c8d9e0f1a2b3c",
+    "answered_at": "2026-11-29T18:02:11Z"
+   }
+  },
+  {
+   "kind": "ai.delegation",
+   "title": "Task delegated to an agent",
+   "when": "Each time a person or an agent hands an agent a task it may act on, with the tools it may use (recorders/js/delegation.mjs, docs/delegation.md).",
+   "fields": [
+    {
+     "name": "system_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the AI system.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "token_digest",
+     "type": "digest",
+     "required": true,
+     "description": "The digest of the signed delegation token (riskrouter-delegation|1). Keep the token itself with the record.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    },
+    {
+     "name": "parent_digest",
+     "type": "digest",
+     "required": false,
+     "description": "The digest of the delegation the issuer itself acted under; absent for a root delegation.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    },
+    {
+     "name": "issuer_agent",
+     "type": "reference",
+     "required": true,
+     "description": "The id of the key that delegated: a person's or an agent's.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    },
+    {
+     "name": "subject_agent",
+     "type": "reference",
+     "required": true,
+     "description": "The id of the agent the task was handed to.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "depth",
+     "type": "integer",
+     "required": true,
+     "description": "How many delegations lie above this one; 0 for a root.",
+     "evidences": [
+      "ai-12-1"
+     ],
+     "min": 0
+    },
+    {
+     "name": "issued_at",
+     "type": "timestamp",
+     "required": true,
+     "description": "When the delegation was signed, UTC.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    }
+   ],
+   "example": {
+    "pack": "ai-act",
+    "pack_version": 1,
+    "kind": "ai.delegation",
+    "record_id": "dlg-4f1c2a9e0b7d3c55",
+    "system_ref": "payments-orchestrator",
+    "token_digest": "4f1c2a9e0b7d3c5512ab34cd56ef7890a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "parent_digest": "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b1a0f9e8d",
+    "issuer_agent": "a3f09c2b7d1e4f60",
+    "subject_agent": "5b7e2d9c0a1f3e48",
+    "depth": 1,
+    "issued_at": "2026-11-30T09:12:04Z"
+   }
+  },
+  {
+   "kind": "ai.tool-call",
+   "title": "Tool called by an agent",
+   "when": "Each time an agent calls a tool it may have to account for: a payment, a write, an external MCP server.",
+   "fields": [
+    {
+     "name": "system_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the AI system.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "call_digest",
+     "type": "digest",
+     "required": true,
+     "description": "The digest of the agent's signed statement of the call (riskrouter-tool-call|1), which holds the digests of the arguments sent and the response received. Keep the statement with the record.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    },
+    {
+     "name": "delegation_digest",
+     "type": "digest",
+     "required": true,
+     "description": "The digest of the delegation the agent acted under.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    },
+    {
+     "name": "agent",
+     "type": "reference",
+     "required": true,
+     "description": "The id of the agent that made the call.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "tool",
+     "type": "reference",
+     "required": true,
+     "description": "The tool called.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "called_at",
+     "type": "timestamp",
+     "required": true,
+     "description": "When the call was made, UTC.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    }
+   ],
+   "example": {
+    "pack": "ai-act",
+    "pack_version": 1,
+    "kind": "ai.tool-call",
+    "record_id": "call-7d3c5512ab34cd56",
+    "system_ref": "payments-orchestrator",
+    "call_digest": "7d3c5512ab34cd56ef7890a1b2c3d4e5f60718293a4b5c6d7e8f904f1c2a9e0b",
+    "delegation_digest": "4f1c2a9e0b7d3c5512ab34cd56ef7890a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "agent": "5b7e2d9c0a1f3e48",
+    "tool": "payments.initiate",
+    "called_at": "2026-11-30T09:12:31Z"
+   }
+  },
+  {
+   "kind": "ai.action-intent",
+   "title": "Action an agent is about to take",
+   "when": "Before an agent acts on the world (a payment, a message sent, a record changed), sealed and confirmed by the log before the action starts (the seal-before-act gate, docs/seal-before-act.md).",
+   "fields": [
+    {
+     "name": "system_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the AI system.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "action_id",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for this action; the outcome record names it again.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "tool",
+     "type": "reference",
+     "required": true,
+     "description": "The tool or operation about to be called.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "arguments_digest",
+     "type": "digest",
+     "required": true,
+     "description": "SHA-256 of the exact arguments the action will be called with. Keep the arguments with the record.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    },
+    {
+     "name": "intended_at",
+     "type": "timestamp",
+     "required": true,
+     "description": "When the agent decided to act, UTC.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    }
+   ],
+   "example": {
+    "pack": "ai-act",
+    "pack_version": 1,
+    "kind": "ai.action-intent",
+    "record_id": "act-2026-11-30-0042",
+    "system_ref": "payments-orchestrator",
+    "action_id": "act-2026-11-30-0042",
+    "tool": "payments.initiate",
+    "arguments_digest": "9a0b7d3c5512ab34cd56ef7890a1b2c3d4e5f60718293a4b5c6d7e8f904f1c2a",
+    "intended_at": "2026-11-30T09:12:30Z"
+   }
+  },
+  {
+   "kind": "ai.action-outcome",
+   "title": "Outcome of an agent's action",
+   "when": "After an action the gate let through has ended, whether it succeeded or failed.",
+   "fields": [
+    {
+     "name": "system_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the AI system.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "action_id",
+     "type": "reference",
+     "required": true,
+     "description": "The action_id of the intent this outcome follows.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "intent_digest",
+     "type": "digest",
+     "required": true,
+     "description": "The record digest of the sealed intent, as the log recorded it.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    },
+    {
+     "name": "status",
+     "type": "enum",
+     "required": true,
+     "description": "Whether the action completed or failed.",
+     "evidences": [
+      "ai-12-1"
+     ],
+     "values": [
+      "completed",
+      "failed"
+     ]
+    },
+    {
+     "name": "result_digest",
+     "type": "digest",
+     "required": true,
+     "description": "SHA-256 of what the action returned, or of the error. Keep it with the record.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    },
+    {
+     "name": "completed_at",
+     "type": "timestamp",
+     "required": true,
+     "description": "When the action ended, UTC.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    }
+   ],
+   "example": {
+    "pack": "ai-act",
+    "pack_version": 1,
+    "kind": "ai.action-outcome",
+    "record_id": "act-2026-11-30-0042-outcome",
+    "system_ref": "payments-orchestrator",
+    "action_id": "act-2026-11-30-0042",
+    "intent_digest": "4f1c2a9e0b7d3c5512ab34cd56ef7890a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "status": "completed",
+    "result_digest": "5512ab34cd56ef7890a1b2c3d4e5f60718293a4b5c6d7e8f904f1c2a9e0b7d3c",
+    "completed_at": "2026-11-30T09:12:31Z"
+   }
+  },
+  {
+   "kind": "ai.retrieval",
+   "title": "Passages retrieved for a model call",
+   "when": "Each time a retrieval step (RAG) hands passages to a model whose answer you may have to account for: which corpus, which query, which passages in which order, by digest only.",
+   "fields": [
+    {
+     "name": "system_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the AI system.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "corpus_digest",
+     "type": "digest",
+     "required": true,
+     "description": "The digest of the index or corpus as it stood, over its files, as for a model's weights (riskrouter-inference-model|1).",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "query_digest",
+     "type": "digest",
+     "required": true,
+     "description": "SHA-256 of the exact query sent to the retriever.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "retrieved_digest",
+     "type": "digest",
+     "required": true,
+     "description": "The digest of the passages handed to the model, in rank order (riskrouter-retrieval|1). Keep the passages with the record.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "retrieved_count",
+     "type": "integer",
+     "required": true,
+     "description": "How many passages were handed to the model.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "inference_record_id",
+     "type": "reference",
+     "required": false,
+     "description": "The record_id of the ai.inference record of the model call these passages fed.",
+     "evidences": [
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "retrieved_at",
+     "type": "timestamp",
+     "required": true,
+     "description": "When the passages were retrieved, UTC.",
+     "evidences": [
+      "ai-12-1"
+     ]
+    }
+   ],
+   "example": {
+    "pack": "ai-act",
+    "pack_version": 1,
+    "kind": "ai.retrieval",
+    "record_id": "ret-2026-11-30-0091",
+    "system_ref": "claims-assistant",
+    "corpus_digest": "3e1f8a2b9c0d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6071829304f1c2a9",
+    "query_digest": "b2c3d4e5f60718293a4b5c6d7e8f904f1c2a9e0b7d3c5512ab34cd56ef7890a1",
+    "retrieved_digest": "7d3c5512ab34cd56ef7890a1b2c3d4e5f60718293a4b5c6d7e8f904f1c2a9e0b",
+    "retrieved_count": 5,
+    "inference_record_id": "inf-2026-11-30-0091",
+    "retrieved_at": "2026-11-30T10:04:12Z"
+   }
   }
  ],
  "retention": "Articles 19(1) and 26(6) set a minimum of six months for the logs they cover, unless other law provides otherwise; this pack does not decide your period. Whether your system is high-risk, and from when these obligations apply to it, is yours to establish from the Regulation.",

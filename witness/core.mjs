@@ -24,7 +24,16 @@
  *   alarms/<log>.json                the evidence, if the log was caught rewriting history
  *   state/<log>.json                 the last head it saw (private working state)
  *   pinned/<log>.json                the log's keys, pinned on first sight
+ *   gossip/<log>.json                how its view of the log compared with its peers' (when peers are configured)
  *   logs.json                        which logs it witnesses
+ *
+ * Gossip (docs/witness-network.md, "Gossip between witnesses"). A log that shows one history to one witness and
+ * another to a second can fool each of them alone. So, in its own round and never on a request, a witness may read
+ * the latest cosignature each configured peer publishes for a log it follows, check the peer's signature with the
+ * peer's key (configured, never offered) and the head's signature with the log's pinned key, and compare: the same
+ * size with another root, or a larger head the log cannot prove consistent with the smaller, is a split view and
+ * raises the same alarm, with both log-signed heads as evidence. A peer whose cosignature or head does not verify is
+ * ignored, never believed: a peer cannot frame a log with a head the log did not sign.
  */
 import { verifyConsistency, headPayload } from '../tools/merkle.mjs';
 
@@ -218,8 +227,82 @@ export async function witnessLog({ log, fetchImpl, store, signer, now = () => ne
   return { log: log.id, status: 'cosigned', tree_size: head.tree_size, checked };
 }
 
-/** A whole round: resolve the logs, witness each, record which logs this witness follows. */
-export async function runWitness({ configured = [], registryUrl = null, fetchImpl, store, signer, now = () => new Date() }) {
+function checkPeer(peer) {
+  let url;
+  try { url = new URL(peer?.url); } catch { return 'a peer needs a url'; }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isPrivateHost(url.hostname))) return `peer ${peer.url}: must be https`;
+  if (url.username || url.password || url.search || url.hash) return `peer ${peer.url}: must be a plain base URL`;
+  if (!/^[0-9a-f]{16}$/.test(String(peer.witness_id)) || !peer.public_key?.x || !peer.public_key?.y) return `peer ${peer.url}: needs its witness_id and public_key, as it publishes them`;
+  return null;
+}
+
+/**
+ * Compare this witness's view of each log with its peers'. Peers come only from the witness's own configuration,
+ * each with the key it publishes; the key's id is checked against it. Returns one result per peer and log.
+ */
+export async function gossip({ peers = [], logs, fetchImpl, store, now = () => new Date() }) {
+  const results = [];
+  const usable = [];
+  for (const peer of peers) {
+    const problem = checkPeer(peer) || (await witnessIdOf(peer.public_key) !== peer.witness_id ? `peer ${peer.url}: its public key is not witness ${peer.witness_id}'s` : null);
+    if (problem) results.push({ log: '(gossip)', status: 'refused', reason: problem });
+    else usable.push(peer);
+  }
+  for (const log of logs) {
+    const state = await store.get(`state/${log.id}.json`);
+    if (!state || await store.get(`alarms/${log.id}.json`)) continue;
+    const mine = state.head;
+    const views = [];
+    for (const peer of usable) {
+      const base = peer.url.replace(/\/+$/, '');
+      const view = { witness_id: peer.witness_id, url: base };
+      let doc;
+      try {
+        const r = await fetchImpl(`${base}/cosignatures/${log.id}/latest.json`, { headers: { Accept: 'application/json' } });
+        if (r.status === 404) { views.push({ ...view, status: 'not-following' }); continue; }
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        doc = await r.json();
+      } catch (e) { views.push({ ...view, status: 'unreachable', reason: String(e.message).slice(0, 120) }); continue; }
+      const payload = doc?.head ? cosignPayload({ witness_id: peer.witness_id, tree_size: doc.head.tree_size, root_hash: doc.head.root_hash, cosigned_at: doc.cosigned_at }) : null;
+      if (doc?.format !== COSIGNATURE_FORMAT || doc.witness_id !== peer.witness_id || doc.cosignature?.signed_payload !== payload ||
+        !await verifyP256(peer.public_key, payload, doc.cosignature?.signature)) {
+        views.push({ ...view, status: 'ignored', reason: 'its cosignature does not verify with its key' }); continue;
+      }
+      const theirs = doc.head;
+      const sig = await verifyHead({ head: theirs, signature: doc.head_signature }, log.keys);
+      if (!sig.ok) { views.push({ ...view, status: 'ignored', reason: `the head it cosigned is not the log's (${sig.reason})` }); continue; }
+      const evidence = { this_witness: state, peer: doc };
+      const split = async (reason) => {
+        await raiseAlarm(store, log.id, now, reason, evidence);
+        views.push({ ...view, status: 'alarm', reason, tree_size: theirs.tree_size });
+      };
+      if (theirs.tree_size === mine.tree_size) {
+        if (theirs.root_hash !== mine.root_hash) { await split(`split view: the log signed two heads of size ${mine.tree_size} with different roots, one seen by this witness, one by witness ${peer.witness_id}`); continue; }
+        views.push({ ...view, status: 'agrees', tree_size: theirs.tree_size });
+        continue;
+      }
+      const [small, large] = theirs.tree_size < mine.tree_size ? [theirs, mine] : [mine, theirs];
+      let proof;
+      try {
+        const r = await fetchImpl(`${log.api.replace(/\/+$/, '')}/api/v2/evidence/consistency?first=${small.tree_size}&second=${large.tree_size}`, { headers: { Accept: 'application/json' } });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        proof = await r.json();
+      } catch (e) { views.push({ ...view, status: 'unresolved', reason: `the log gave no consistency proof (${String(e.message).slice(0, 80)}); asked again next round`, tree_size: theirs.tree_size }); continue; }
+      if (!await verifyConsistency(small.tree_size, large.tree_size, small.root_hash, large.root_hash, proof.proof || [])) {
+        evidence.proof = proof;
+        await split(`split view: the head of size ${large.tree_size} is not consistent with the head of size ${small.tree_size}, one seen by this witness, one by witness ${peer.witness_id}`);
+        continue;
+      }
+      views.push({ ...view, status: 'agrees', tree_size: theirs.tree_size });
+    }
+    await store.put(`gossip/${log.id}.json`, { log: log.id, round_at: now().toISOString(), this_witness: { tree_size: mine.tree_size, root_hash: mine.root_hash }, peers: views });
+    for (const v of views) results.push({ log: log.id, status: v.status === 'alarm' ? 'alarm' : `gossip-${v.status}`, peer: v.witness_id, ...(v.reason ? { reason: v.reason } : {}) });
+  }
+  return results;
+}
+
+/** A whole round: resolve the logs, witness each, compare with peers, record which logs this witness follows. */
+export async function runWitness({ configured = [], registryUrl = null, peers = [], fetchImpl, store, signer, now = () => new Date() }) {
   const { logs, results } = await resolveLogs({ configured, registryUrl, fetchImpl, store, now });
   for (const log of logs) {
     try {
@@ -228,11 +311,12 @@ export async function runWitness({ configured = [], registryUrl = null, fetchImp
       results.push({ log: log.id, status: 'refused', reason: String(e?.message || e).slice(0, 200) });
     }
   }
+  if (peers.length) results.push(...await gossip({ peers, logs, fetchImpl, store, now }));
   const api = new Map(logs.map((l) => [l.id, l.api]));
   await store.put('logs.json', {
     witness_id: signer.witness_id,
     round_at: now().toISOString(),
-    logs: results.filter((r) => LOG_ID.test(r.log)).map((r) => ({ id: r.log, api: api.get(r.log) || null, status: r.status, ...(r.tree_size != null ? { tree_size: r.tree_size } : {}), ...(r.reason ? { reason: r.reason } : {}) }))
+    logs: results.filter((r) => LOG_ID.test(r.log) && !r.peer).map((r) => ({ id: r.log, api: api.get(r.log) || null, status: r.status, ...(r.tree_size != null ? { tree_size: r.tree_size } : {}), ...(r.reason ? { reason: r.reason } : {}) }))
   });
   return results;
 }
@@ -256,14 +340,14 @@ export async function serveRequest(request, { store, published }) {
       format: 'riskrouter-witness|1',
       witness: published || null,
       last_round: logs || null,
-      paths: ['/public-key.json', '/logs.json', '/cosignatures/<log>/latest.json', '/alarms/<log>.json'],
+      paths: ['/public-key.json', '/logs.json', '/cosignatures/<log>/latest.json', '/alarms/<log>.json', '/gossip/<log>.json'],
       about: 'An independent witness of append-only evidence logs. It co-signs a log\'s head only after checking it is consistent with every head it saw before. https://riskrouter.eu/witnesses'
     });
   }
-  const m = pathname.match(/^\/(cosignatures\/([a-z0-9-]+)\/latest|alarms\/([a-z0-9-]+))\.json$/);
-  if (m && LOG_ID.test(m[2] || m[3])) {
+  const m = pathname.match(/^\/(cosignatures\/([a-z0-9-]+)\/latest|alarms\/([a-z0-9-]+)|gossip\/([a-z0-9-]+))\.json$/);
+  if (m && LOG_ID.test(m[2] || m[3] || m[4])) {
     const doc = await store.get(`${m[1]}.json`);
-    return doc ? json(200, doc) : json(404, { error: m[2] ? 'no cosignature of that log' : 'no alarm for that log' });
+    return doc ? json(200, doc) : json(404, { error: m[2] ? 'no cosignature of that log' : m[3] ? 'no alarm for that log' : 'no comparison with peers for that log' });
   }
   return json(404, { error: 'not found' });
 }

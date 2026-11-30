@@ -40,7 +40,9 @@ import { canonicalForm, verifyExport, verifyEntryProof } from './verify-ledger.m
 import { leafHash, leafString, rootHash, headPayload, canonicalTimestamp, verifyInclusion, verifyConsistency, claimPayload, verifyClaim } from './merkle.mjs';
 import { loadKeyring, pickKey } from './keyring.mjs';
 import { canonicalRecord, recordDigest, acceptableRecord, checkBundleRecord, BUNDLE_FORMAT,
-  DISCLOSURE_BUNDLE_FORMAT, checkDisclosure, fieldSalt, fieldCommitment, sealedRecord } from './records.mjs';
+  DISCLOSURE_BUNDLE_FORMAT, checkDisclosure, fieldSalt, fieldCommitment, sealedRecord, inferenceModelDigest, inferenceNonce } from './records.mjs';
+import { deriveH as zkDeriveH, encodePoint as zkEncode, modelDigest as zkModelDigest, verify as zkVerify, verifyTree as zkVerifyTree, verifyForest as zkVerifyForest, commitValue as zkCommitValue, verifyPredicate as zkVerifyPredicate } from './zk.mjs';
+import { verify as mldsaVerify } from './mldsa.mjs';
 import { chainPayload, linksDigest, CHAIN_FORMAT } from './merkle.mjs';
 import { verifyChainStatement, checkCompleteness, checkSpotCheck, selectSample, COMPLETENESS_FORMAT, SPOT_CHECK_FORMAT } from './chains.mjs';
 import { verifyTimestampFile, TIMESTAMP_FORMAT } from './tsa.mjs';
@@ -163,6 +165,65 @@ export function buildCases(v) {
     add('disclosure.sealed_record', { record: d.record, secret_hex: d.secret_hex }, d.sealed_canonical);
     add('record.digest', { salt_hex: d.salt_hex, record: d.sealed_record }, d.record_digest);
   }
+  // Zero-knowledge proofs for linear scoring models (docs/zk-linear.md).
+  if (v.zk_linear) {
+    const z = v.zk_linear;
+    add('zk.h_point', {}, z.h.point);
+    add('zk.model_digest', { commitment: z.commitment }, z.model_digest);
+    add('zk.verify', { commitment: z.commitment, proof: z.proof }, true);
+    add('zk.verify', { commitment: z.commitment, proof: { ...z.proof, score: z.proof.score + 1 } }, false);
+    add('zk.verify', { commitment: z.commitment, proof: { ...z.proof, input: { ...z.proof.input, missed_payments: 0 } } }, false);
+  }
+  if (v.zk_tree) {
+    const t = v.zk_tree;
+    add('zk.model_digest', { commitment: t.commitment }, t.model_digest);
+    add('zk.tree_verify', { commitment: t.commitment, proof: t.proof }, true);
+    add('zk.tree_verify', { commitment: t.commitment, proof: { ...t.proof, output: t.proof.output - 1 } }, false);
+    add('zk.tree_verify', { commitment: t.commitment, proof: { ...t.proof, input: { ...t.proof.input, income: 2000 } } }, false);
+  }
+  if (v.zk_forest) {
+    const t = v.zk_forest;
+    add('zk.model_digest', { commitment: t.commitment }, t.model_digest);
+    add('zk.forest_verify', { commitment: t.commitment, proof: t.proof }, true);
+    add('zk.forest_verify', { commitment: t.commitment, proof: { ...t.proof, output: t.proof.output + 1 } }, false);
+  }
+  if (v.zk_predicate) {
+    const p = v.zk_predicate;
+    add('zk.value_commitment', { value: p.le.value, secret_hex: p.secret_hex, label: p.le.label }, p.le.commitment);
+    add('zk.predicate_verify', { proof: p.le.proof }, true);
+    add('zk.predicate_verify', { proof: { ...p.le.proof, bound: 3000 } }, false);
+    add('zk.predicate_verify', { proof: p.eq.proof }, true);
+    add('zk.predicate_verify', { proof: { ...p.eq.proof, bound: 0 } }, false);
+  }
+  // TPM-backed checkpoints (docs/tpm-journal.md): the qualifying data a quote is made over.
+  if (v.tpm_quote) add('tpm.qualifying_data', { journal_id: v.tpm_quote.journal_id, n: v.tpm_quote.n, head: v.tpm_quote.head }, v.tpm_quote.qualifying_data);
+  // Links between Signed Statements (docs/scitt-links.md): the payload the linking statement carries.
+  if (v.scitt_link) add('scitt.link_payload', { link: v.scitt_link.link }, v.scitt_link.payload_hex);
+  // Retrieval records (docs/verifiable-inference.md): the digest of the passages a model was handed, in order.
+  if (v.retrieval) {
+    add('retrieval.digest', { passages: v.retrieval.passages }, v.retrieval.retrieved_digest);
+    add('retrieval.digest', { passages: [...v.retrieval.passages].reverse() }, crypto.createHash('sha256').update(`riskrouter-retrieval|1\n${[...v.retrieval.passage_digests].reverse().map((d) => `${d}\n`).join('')}`, 'utf8').digest('hex'));
+  }
+  // Salt recovery (docs/salt-recovery.md): derived salts and Shamir shares.
+  if (v.salt_recovery) {
+    const r = v.salt_recovery;
+    add('recovery.salt', { secret_hex: r.secret_hex, record: r.record }, r.salt_hex);
+    add('recovery.combine', { shares: [r.shares[4], r.shares[0], r.shares[2]] }, r.secret_hex);
+    add('recovery.combine', { shares: [r.shares[1], r.shares[3]] }, false);
+    add('recovery.combine', { shares: [r.shares[0], r.shares[1], r.shares[2].replace(/\|([0-9a-f]{8})$/, (m, c) => `|${c === '00000000' ? '00000001' : '00000000'}`)] }, false);
+  }
+  // Post-quantum cosignatures of heads (docs/post-quantum.md): ML-DSA-65 over the frozen head payload.
+  if (v.pq_head) {
+    const c = v.pq_head.cosignature, k = v.pq_head.key;
+    add('pq.head_verify', { public_key: k.public_key, payload: c.payload, signature: c.signature }, true);
+    add('pq.head_verify', { public_key: k.public_key, payload: c.payload.replace(/\|1204\|/, '|1205|'), signature: c.signature }, false);
+    add('pq.key_id', { public_key: k.public_key }, k.key_id);
+  }
+  // Verifiable inference (docs/verifiable-inference.md): the model digest and the attestation nonce.
+  if (v.inference) {
+    add('inference.model_digest', { manifest: v.inference.manifest }, v.inference.model_digest);
+    add('inference.nonce', { model_digest: v.inference.model_digest, input_digest: v.inference.input_digest }, v.inference.nonce);
+  }
 
   return { format: CASES_FORMAT, vectors: v.format, cases_digest: sha(JSON.stringify(cases)), cases };
 }
@@ -170,6 +231,32 @@ export function buildCases(v) {
 /* ------------------------------------------------------- the reference */
 
 /** This repository's own code answering a case; `self` and the tests use it. */
+// Salt recovery (docs/salt-recovery.md), kept here so the kit needs nothing from recorders/.
+function deriveSalt(secretHex, record) {
+  return crypto.createHmac('sha256', Buffer.from(secretHex, 'hex')).update('riskrouter-salt|1|' + canonicalRecord(record), 'utf8').digest().subarray(0, 16).toString('hex');
+}
+function shamirCombine(texts) {
+  const mul = (a, b) => { let r = 0; while (b) { if (b & 1) r ^= a; a <<= 1; if (a & 0x100) a ^= 0x11b; b >>= 1; } return r; };
+  const inv = (a) => { let r = 1, e = 254; while (e) { if (e & 1) r = mul(r, a); a = mul(a, a); e >>= 1; } return r; };
+  const sha = (b) => crypto.createHash('sha256').update(b).digest('hex');
+  const shares = texts.map((t) => {
+    const m = String(t).trim().match(/^(riskrouter-share\|1\|([0-9a-f]{16})\|(\d{1,3})\|(\d{1,3})\|((?:[0-9a-f]{2}){16,64}))\|([0-9a-f]{8})$/);
+    if (!m || sha(Buffer.from(m[1], 'utf8')).slice(0, 8) !== m[6]) throw new Error('not a valid share');
+    return { id: m[2], k: Number(m[3]), x: Number(m[4]), y: Buffer.from(m[5], 'hex') };
+  });
+  const k = shares[0].k;
+  if (shares.length < k || new Set(shares.map((s) => s.x)).size !== shares.length || shares.some((s) => s.id !== shares[0].id || s.k !== k)) throw new Error('unusable shares');
+  const use = shares.slice(0, k);
+  const out = Buffer.alloc(use[0].y.length);
+  for (let b = 0; b < out.length; b++) {
+    let acc = 0;
+    for (const si of use) { let num = 1, den = 1; for (const sj of use) if (sj !== si) { num = mul(num, sj.x); den = mul(den, sj.x ^ si.x); } acc ^= mul(si.y[b], mul(num, inv(den))); }
+    out[b] = acc;
+  }
+  if (sha(Buffer.concat([Buffer.from('riskrouter-share-secret|1|', 'utf8'), out])).slice(0, 16) !== shares[0].id) throw new Error('wrong secret');
+  return out;
+}
+
 export async function referenceAnswer(c) {
   const i = c.input;
   switch (c.op) {
@@ -202,6 +289,22 @@ export async function referenceAnswer(c) {
     case 'disclosure.field_salt': return fieldSalt(i.secret_hex, i.name);
     case 'disclosure.commitment': return fieldCommitment(i.field_salt_hex, i.name, i.value);
     case 'disclosure.sealed_record': return canonicalRecord(sealedRecord(i.record, i.secret_hex));
+    case 'zk.h_point': return zkEncode(zkDeriveH().point);
+    case 'zk.model_digest': return zkModelDigest(i.commitment);
+    case 'zk.verify': return !zkVerify(i.commitment, i.proof).some((l) => l.failed);
+    case 'zk.tree_verify': return !zkVerifyTree(i.commitment, i.proof).some((l) => l.failed);
+    case 'zk.value_commitment': return zkCommitValue(i.value, i.secret_hex, i.label);
+    case 'zk.predicate_verify': return !zkVerifyPredicate(i.proof).some((l) => l.failed);
+    case 'zk.forest_verify': return !zkVerifyForest(i.commitment, i.proof).some((l) => l.failed);
+    case 'tpm.qualifying_data': return crypto.createHash('sha256').update(`riskrouter-tpm-checkpoint|1|${i.journal_id}|${i.n}|${i.head}`, 'utf8').digest('hex');
+    case 'scitt.link_payload': return crypto.createHash('sha256').update(canonicalRecord(i.link), 'utf8').digest('hex');
+    case 'retrieval.digest': return crypto.createHash('sha256').update(`riskrouter-retrieval|1\n${i.passages.map((p) => `${crypto.createHash('sha256').update(p, 'utf8').digest('hex')}\n`).join('')}`, 'utf8').digest('hex');
+    case 'recovery.salt': return deriveSalt(i.secret_hex, i.record);
+    case 'recovery.combine': try { return shamirCombine(i.shares).toString('hex'); } catch { return false; }
+    case 'pq.head_verify': return mldsaVerify('ML-DSA-65', Buffer.from(i.public_key, 'base64'), Buffer.from(i.payload, 'utf8'), Buffer.from(i.signature, 'base64'), { context: Buffer.from('riskrouter-pq-head|1', 'utf8') });
+    case 'pq.key_id': return crypto.createHash('sha256').update(Buffer.from(i.public_key, 'base64')).digest('hex').slice(0, 16);
+    case 'inference.model_digest': return inferenceModelDigest(i.manifest);
+    case 'inference.nonce': return inferenceNonce(i.model_digest, i.input_digest);
     default: throw new Error(`unknown operation ${c.op}`);
   }
 }
@@ -404,6 +507,75 @@ export async function checkArtefact(doc, ring) {
     push(digest && digest === doc.evidence_proof?.entry?.record_digest ? { ok: 'pack: the note and its salt produce the recorded digest' } : { failed: 'pack: the note and its salt do not produce the recorded digest' });
     for (const r of (await checkArtefact(doc.evidence_proof, ring))) push(r);
     for (const r of (await checkArtefact(doc.quote_proof, ring))) push(r);
+  } else if (fmt === 'riskrouter-escrow-file|1') {
+    // Escrow evidence (docs/escrow-and-parametric.md): releases against the terms they name.
+    const pre = async (b, tag) => { for (const r of await checkArtefact(b, ring)) push(r.ok ? { ok: `${tag}: ${r.ok}` } : r.failed ? { failed: `${tag}: ${r.failed}` } : { skipped: `${tag}: ${r.skipped}` }); };
+    await pre(doc.terms || {}, 'terms');
+    const t = doc.terms?.record || {}, te = doc.terms?.proof?.entry || {};
+    if (t.kind !== 'escrow.terms' || !Number.isSafeInteger(t.amount_cents)) push({ failed: 'escrow: the terms are not an escrow.terms record' });
+    else {
+      const rel = [...(doc.releases || [])].sort((a, b) => (a.proof?.entry?.leaf_index ?? 0) - (b.proof?.entry?.leaf_index ?? 0));
+      let paid = 0, bad = false;
+      for (const b of rel) {
+        await pre(b, `release ${b.record?.record_id ?? '?'}`);
+        const r = b.record || {}, e = b.proof?.entry || {};
+        const why = r.kind !== 'escrow.release' ? 'is not an escrow.release'
+          : r.escrow_ref !== t.escrow_ref ? 'is of another escrow'
+            : r.terms_digest !== te.record_digest ? 'names other terms than these'
+              : e.distributor_id !== te.distributor_id ? 'was sealed under another key than the terms'
+                : !(e.leaf_index > te.leaf_index) ? 'was sealed before the terms'
+                  : !Number.isSafeInteger(r.amount_cents) || r.amount_cents < 0 ? 'has no whole amount in cents' : null;
+        if (why) { push({ failed: `escrow: release ${r.record_id ?? '?'} ${why}` }); bad = true; continue; }
+        if (r.decision === 'released' || r.decision === 'returned') paid += r.amount_cents;
+        if (paid > t.amount_cents) { push({ failed: `escrow: release ${r.record_id} takes the total paid out to ${paid} cents, more than the ${t.amount_cents} held` }); bad = true; }
+        else push({ ok: `escrow: ${r.decision} ${r.amount_cents} cents ${r.to_party_ref ? `to ${r.to_party_ref} ` : ''}at leaf ${e.leaf_index}, by ${r.decided_by_ref}` });
+      }
+      if (!bad) push({ ok: `escrow ${t.escrow_ref}: ${rel.length} decision(s) on the terms sealed at leaf ${te.leaf_index}; ${paid} of ${t.amount_cents} ${t.currency} cents paid out, never more than held` });
+      push({ skipped: 'escrow: that no decision was left out: check the escrow\'s completeness chain; and that a release met its conditions: that is the agent\'s judgement, and the evidence it names' });
+    }
+  } else if (fmt === 'riskrouter-parametric-file|1') {
+    // Parametric triggers (docs/escrow-and-parametric.md): recompute the result from the sealed observations.
+    const pre = async (b, tag) => { for (const r of await checkArtefact(b, ring)) push(r.ok ? { ok: `${tag}: ${r.ok}` } : r.failed ? { failed: `${tag}: ${r.failed}` } : { skipped: `${tag}: ${r.skipped}` }); };
+    await pre(doc.terms || {}, 'terms');
+    for (const o of doc.observations || []) await pre(o, `observation ${o.record?.record_id ?? '?'}`);
+    await pre(doc.evaluation || {}, 'evaluation');
+    const t = doc.terms?.record || {}, te = doc.terms?.proof?.entry || {};
+    const ev = doc.evaluation?.record || {}, ee = doc.evaluation?.proof?.entry || {};
+    const obs = new Map((doc.observations || []).map((b) => [b.proof?.entry?.record_digest, b]));
+    const used = Array.isArray(ev.observation_digests) ? ev.observation_digests.map((d) => obs.get(d)) : [];
+    const why = t.kind !== 'parametric.terms' ? 'the terms are not a parametric.terms record'
+      : ev.kind !== 'parametric.evaluation' ? 'the evaluation is not a parametric.evaluation record'
+        : ev.terms_digest !== te.record_digest || ev.policy_ref !== t.policy_ref ? 'the evaluation names other terms'
+          : !used.length || used.some((b) => !b) ? 'an observation the evaluation used is not in the file'
+            : used.some((b) => b.record.kind !== 'parametric.observation' || b.record.policy_ref !== t.policy_ref || b.record.index_ref !== t.index_ref || b.record.unit !== t.unit) ? 'an observation is of another policy, index or unit'
+              : used.some((b) => b.record.observed_at < t.window_from || b.record.observed_at > t.window_to) ? 'an observation falls outside the terms\' window'
+                : [doc.terms, ...used].some((b) => b.proof?.entry?.distributor_id !== ee.distributor_id) ? 'the records were sealed under different keys'
+                  : !(te.leaf_index < ee.leaf_index) || used.some((b) => !(b.proof.entry.leaf_index < ee.leaf_index)) ? 'the terms or an observation were sealed after the evaluation'
+                    : null;
+    if (why) push({ failed: `parametric: ${why}` });
+    else {
+      const vals = used.map((b) => b.record.value);
+      const value = t.aggregate === 'max' ? Math.max(...vals) : t.aggregate === 'min' ? Math.min(...vals) : vals.reduce((a, b) => a + b, 0);
+      const triggered = t.op === 'ge' ? value >= t.threshold : value <= t.threshold;
+      if (value !== ev.value || triggered !== ev.triggered) push({ failed: `parametric: the sealed observations give ${t.aggregate} ${value}, ${triggered ? 'triggered' : 'not triggered'}; the evaluation says ${ev.value}, ${ev.triggered ? 'triggered' : 'not triggered'}` });
+      else push({ ok: `parametric ${t.policy_ref}: ${t.aggregate} of ${used.length} sealed observation(s) of ${t.index_ref} is ${value} ${t.unit}, ${t.op === 'ge' ? 'at least' : 'at most'} ${t.threshold}: ${triggered ? 'triggered' : 'not triggered'}, as the evaluation sealed at leaf ${ee.leaf_index} says` });
+      push({ skipped: 'parametric: that each value is the one in its source: compare the raw data file with its source_digest' });
+    }
+  } else if (fmt === 'riskrouter-gate|1') {
+    // Seal before act (docs/seal-before-act.md): an intent sealed before its outcome, under the same key.
+    const i = doc.intent || {}, o = doc.outcome || {};
+    for (const r of await checkArtefact(i, ring)) push({ ...r, ...(r.ok ? { ok: `intent: ${r.ok}` } : r.failed ? { failed: `intent: ${r.failed}` } : { skipped: `intent: ${r.skipped}` }) });
+    for (const r of await checkArtefact(o, ring)) push({ ...r, ...(r.ok ? { ok: `outcome: ${r.ok}` } : r.failed ? { failed: `outcome: ${r.failed}` } : { skipped: `outcome: ${r.skipped}` }) });
+    const ie = i.proof?.entry || {}, oe = o.proof?.entry || {};
+    if (i.record?.kind !== 'ai.action-intent' || o.record?.kind !== 'ai.action-outcome') push({ failed: 'gate: the files are not an ai.action-intent and an ai.action-outcome' });
+    else if (o.record.intent_digest !== ie.record_digest) push({ failed: 'gate: the outcome does not name this intent' });
+    else if (o.record.action_id !== i.record.action_id) push({ failed: 'gate: the intent and the outcome are of different actions' });
+    else if (ie.distributor_id !== oe.distributor_id) push({ failed: 'gate: the intent and the outcome were recorded under different keys' });
+    else if (!(Number.isSafeInteger(ie.leaf_index) && Number.isSafeInteger(oe.leaf_index) && ie.leaf_index < oe.leaf_index)) push({ failed: 'gate: the outcome is not after the intent in the log' });
+    else {
+      push({ ok: `gate: action ${i.record.action_id} (${i.record.tool}) was sealed as intent at leaf ${ie.leaf_index}, ${ie.created_at}, before its outcome (${o.record.status}) at leaf ${oe.leaf_index}, ${oe.created_at}` });
+      push({ skipped: 'gate: that no action was taken outside the gate, or that the tool received the arguments sealed: neither can a log show' });
+    }
   } else if (fmt === 'riskrouter-evidence-cosignature|v2' || fmt === 'riskrouter-evidence-consistency|v2') {
     push({ skipped: `${fmt}: needs the head or witness key the holder saved; check it with riskrouter_verify.py` });
   } else {

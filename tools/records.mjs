@@ -14,6 +14,7 @@
  *   node records.mjs check    bundle.json [--key <key file or directory>]
  *   node records.mjs seal-fields record.json [--secret <hex>] [--salt <hex>]   seal one commitment per field
  *   node records.mjs disclose record.json --secret <hex> --salt <hex> --proof proof.json --fields a,b   > disclosure.json
+ *   node records.mjs redact   record.json --secret <hex> --salt <hex> --proof proof.json --erase a,b    > redacted.json
  *
  *   --packs <dir>   where the pack files are (default: ./packs beside this file, then ../packs)
  *
@@ -343,6 +344,22 @@ export function makeDisclosure(record, secretHex, saltHex, proof, names) {
   return { format: DISCLOSURE_BUNDLE_FORMAT, record: sealedRecord(record, secretHex), salt_hex: saltHex, proof, disclosed };
 }
 
+/**
+ * Verifiable redaction (docs/redaction.md): the erasure of some fields of a sealed record, keeping proof of the rest.
+ * It is a disclosure of every field except the erased ones, so it is an ordinary riskrouter-disclosure-bundle|1 that
+ * every verifier already checks: the kept fields are shown to be exactly what was sealed, and the erased ones remain
+ * only as commitments. Once the firm destroys the erased values and the disclosure secret, nobody, the firm included,
+ * can recover or re-prove an erased value; the log and the rest of the chain are untouched.
+ */
+export function makeRedaction(record, secretHex, saltHex, proof, erase) {
+  const gone = [...new Set(erase)];
+  if (gone.length === 0) throw new RecordError('name at least one field to erase');
+  for (const name of gone) if (!(name in record)) throw new RecordError(`the record has no field ${JSON.stringify(name)}`);
+  const kept = Object.keys(record).filter((n) => !gone.includes(n));
+  if (kept.length === 0) throw new RecordError('every field would be erased: delete the record, its salt and the secret instead; the digest in the log then points to nothing anyone can recover');
+  return makeDisclosure(record, secretHex, saltHex, proof, kept);
+}
+
 /** The record half of a disclosure: the sealed record's digest, its shape, and every disclosed field against its commitment. */
 export function checkDisclosure(bundle) {
   const lines = [];
@@ -368,6 +385,37 @@ export function checkDisclosure(bundle) {
   return lines;
 }
 
+/* ---------------------------------------------------- verifiable inference */
+
+/*
+ * docs/verifiable-inference.md, 29 November 2026. Two frozen strings:
+ *   model digest  SHA-256(UTF-8("riskrouter-inference-model|1\n" || for each file sorted by the UTF-8 bytes of its name: "<sha256> <name>\n"))
+ *   nonce         SHA-256(UTF-8("riskrouter-inference-nonce|1|" || model_digest || "|" || input_digest))
+ */
+export const INFERENCE_MODEL_FORMAT = 'riskrouter-inference-model|1';
+export const INFERENCE_NONCE_FORMAT = 'riskrouter-inference-nonce|1';
+
+/** The model digest from a manifest of the weight files: [{ name, sha256 }], in any order. */
+export function inferenceModelDigest(manifest) {
+  if (!Array.isArray(manifest) || manifest.length === 0) throw new RecordError('the manifest names at least one file');
+  const names = new Set();
+  for (const f of manifest) {
+    if (typeof f?.name !== 'string' || !f.name || /[\n\r]/.test(f.name) || !DIGEST.test(f?.sha256 || '')) {
+      throw new RecordError('each manifest entry is { name, sha256 }: a name without line breaks and a 64-hex digest');
+    }
+    if (names.has(f.name)) throw new RecordError(`${f.name} is named twice`);
+    names.add(f.name);
+  }
+  const lines = [...manifest].sort((a, b) => Buffer.compare(Buffer.from(a.name, 'utf8'), Buffer.from(b.name, 'utf8'))).map((f) => `${f.sha256} ${f.name}\n`);
+  return crypto.createHash('sha256').update(`${INFERENCE_MODEL_FORMAT}\n${lines.join('')}`, 'utf8').digest('hex');
+}
+
+/** The nonce an attestation for this call is requested with. */
+export function inferenceNonce(modelDigestHex, inputDigestHex) {
+  if (!DIGEST.test(modelDigestHex || '') || !DIGEST.test(inputDigestHex || '')) throw new RecordError('the model and input digests are 64 lowercase hex characters');
+  return crypto.createHash('sha256').update(`${INFERENCE_NONCE_FORMAT}|${modelDigestHex}|${inputDigestHex}`, 'utf8').digest('hex');
+}
+
 /* -------------------------------------------------------------------- cli */
 
 function opt(args, name) {
@@ -384,7 +432,8 @@ async function main() {
   const packsOpt = opt(argv, '--packs'); const saltOpt = opt(packsOpt.rest, '--salt');
   const proofOpt = opt(saltOpt.rest, '--proof'); const keyOpt = opt(proofOpt.rest, '--key');
   const secretOpt = opt(keyOpt.rest, '--secret'); const fieldsOpt = opt(secretOpt.rest, '--fields');
-  const [file] = fieldsOpt.rest;
+  const eraseOpt = opt(fieldsOpt.rest, '--erase');
+  const [file] = eraseOpt.rest;
   const packs = loadPacks(packsDir(packsOpt.value));
   const read = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
   const out = (doc) => process.stdout.write(JSON.stringify(doc, null, 2) + '\n');
@@ -392,7 +441,8 @@ async function main() {
     console.error('usage: node records.mjs packs | validate <record.json> | digest <record.json> [--salt hex] | explain <record.json>\n' +
       '                       | bundle <record.json> --salt <hex> --proof <proof.json> | check <bundle.json> [--key <file|dir>]\n' +
       '                       | seal-fields <record.json> [--secret hex] [--salt hex]\n' +
-      '                       | disclose <record.json> --secret <hex> --salt <hex> --proof <proof.json> --fields a,b   [--packs <dir>]');
+      '                       | disclose <record.json> --secret <hex> --salt <hex> --proof <proof.json> --fields a,b\n' +
+      '                       | redact <record.json> --secret <hex> --salt <hex> --proof <proof.json> --erase a,b   [--packs <dir>]');
     process.exit(2);
   };
   try {
@@ -440,6 +490,19 @@ async function main() {
       const lines = checkDisclosure(bundle);
       for (const l of lines) console.error(l.ok ? `OK    ${l.ok}` : l.failed ? `FAIL  ${l.failed}` : `SKIP  ${l.skipped}`);
       if (lines.some((l) => l.failed)) process.exit(1);
+      out(bundle);
+    } else if (mode === 'redact') {
+      if (!file || !secretOpt.value || !saltOpt.value || !proofOpt.value || !eraseOpt.value) usage();
+      const record = read(file);
+      const erase = eraseOpt.value.split(',').map((x) => x.trim()).filter(Boolean);
+      const bundle = makeRedaction(record, secretOpt.value, saltOpt.value, read(proofOpt.value), erase);
+      const lines = checkDisclosure(bundle);
+      for (const l of lines) console.error(l.ok ? `OK    ${l.ok}` : l.failed ? `FAIL  ${l.failed}` : `SKIP  ${l.skipped}`);
+      if (lines.some((l) => l.failed)) process.exit(1);
+      console.error(`\nKeep this redacted bundle in place of the record. Then destroy, in every copy and backup: the record file,\n` +
+        `the erased values (${erase.join(', ')}) and the disclosure secret. Until the secret is destroyed, the erasure can be undone.\n` +
+        `To record the erasure itself, seal a gdpr.erasure record (pack gdpr-accountability) listing ${recordDigest(saltOpt.value, sealedRecord(record, secretOpt.value))}\n` +
+        'in erased_record_digests.');
       out(bundle);
     } else if (mode === 'check') {
       if (!file) usage();

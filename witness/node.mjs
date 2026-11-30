@@ -59,7 +59,8 @@ export function loadConfig({ configFile, env = process.env }) {
   return {
     name: c.name ?? env.WITNESS_NAME ?? null,
     logs,
-    follow_registry: c.follow_registry !== undefined ? c.follow_registry : (env.FOLLOW_REGISTRY || null)
+    follow_registry: c.follow_registry !== undefined ? c.follow_registry : (env.FOLLOW_REGISTRY || null),
+    peers: c.peers ?? (env.WITNESS_PEERS ? JSON.parse(env.WITNESS_PEERS) : [])
   };
 }
 
@@ -77,7 +78,7 @@ const publishedOf = (signer) => ({ witness_id: signer.witness_id, name: signer.n
 export async function runOnce({ config, stateDir, signer, fetchImpl = fetch, now, log = console.log }) {
   const store = directoryStore(stateDir);
   await store.put('public-key.json', publishedOf(signer));
-  const results = await runWitness({ configured: config.logs, registryUrl: config.follow_registry, fetchImpl, store, signer, ...(now ? { now } : {}) });
+  const results = await runWitness({ configured: config.logs, registryUrl: config.follow_registry, peers: config.peers || [], fetchImpl, store, signer, ...(now ? { now } : {}) });
   for (const r of results) log(`${r.status.padEnd(9)} ${r.log}${r.tree_size != null ? ` tree_size ${r.tree_size}` : ''}${r.reason ? `: ${r.reason}` : ''}`);
   const code = results.some((r) => r.status === 'alarm' || r.status === 'halted') ? 2
     : results.some((r) => r.status === 'cosigned') ? 0 : 1;

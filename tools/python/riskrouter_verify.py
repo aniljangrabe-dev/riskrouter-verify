@@ -6,6 +6,10 @@ riskrouter_verify.py: an independent verifier for RiskRouter evidence.
 
     python3 riskrouter_verify.py FILE [--key signing-key.json | --key anchors/] [--expect-head HEX]
                                       [--saved-head HEAD.json] [--witness-key KEY.json]
+    python3 riskrouter_verify.py PROOF --model commitment.json      a zero-knowledge proof (docs/zk-linear.md)
+    python3 riskrouter_verify.py CALL --delegations delegations.json [--root AGENT_ID]   a tool call's delegation chain
+    python3 riskrouter_verify.py PQHEAD --pq-key anchors/pq/log.json [--key anchors/] [--bundle B --consistency C]
+                                                                    a post-quantum (ML-DSA-65) cosignature of a head
     python3 riskrouter_verify.py --self-test
 
 Standard library only. Python 3.8 or later. No network access, ever.
@@ -732,6 +736,960 @@ def field_commitment(field_salt_hex, name, value):
     if not isinstance(field_salt_hex, str) or not HEX64.match(field_salt_hex):
         raise ValueError("a field salt is 32 bytes of lowercase hex")
     return sha256_hex(bytes.fromhex(field_salt_hex) + canonical_record({name: value}).encode("utf-8"))
+
+
+# Verifiable inference (docs/verifiable-inference.md): two frozen strings.
+INFERENCE_MODEL_FORMAT = "riskrouter-inference-model|1"
+INFERENCE_NONCE_FORMAT = "riskrouter-inference-nonce|1"
+
+
+def inference_model_digest(manifest):
+    """SHA-256(UTF-8(format + "\\n" + for each file sorted by the UTF-8 bytes of its name: "<sha256> <name>\\n"))."""
+    if not isinstance(manifest, list) or not manifest:
+        raise ValueError("the manifest names at least one file")
+    names = set()
+    for f in manifest:
+        name, digest = (f or {}).get("name"), (f or {}).get("sha256")
+        if not isinstance(name, str) or not name or "\n" in name or "\r" in name or not isinstance(digest, str) or not HEX64.match(digest):
+            raise ValueError("each manifest entry is {name, sha256}: a name without line breaks and a 64-hex digest")
+        if name in names:
+            raise ValueError("%s is named twice" % name)
+        names.add(name)
+    body = "".join("%s %s\n" % (f["sha256"], f["name"]) for f in sorted(manifest, key=lambda f: f["name"].encode("utf-8")))
+    return sha256_hex((INFERENCE_MODEL_FORMAT + "\n" + body).encode("utf-8"))
+
+
+def inference_nonce(model_digest_hex, input_digest_hex):
+    """SHA-256(UTF-8("riskrouter-inference-nonce|1|" + model_digest + "|" + input_digest))."""
+    for v in (model_digest_hex, input_digest_hex):
+        if not isinstance(v, str) or not HEX64.match(v):
+            raise ValueError("the model and input digests are 64 lowercase hex characters")
+    return sha256_hex(("%s|%s|%s" % (INFERENCE_NONCE_FORMAT, model_digest_hex, input_digest_hex)).encode("utf-8"))
+
+
+# Zero-knowledge proofs of inference for linear scoring models (docs/zk-linear.md).
+ZK_MODEL_FORMAT = "riskrouter-zk-linear-model|1"
+ZK_PROOF_FORMAT = "riskrouter-zk-linear-proof|1"
+ZK_SYSTEM = "riskrouter-zk-linear|1"
+_ZK_POINT = re.compile(r"^0[23][0-9a-f]{64}$")
+
+
+def zk_h_point():
+    """H by try-and-increment (frozen): returns (counter, point)."""
+    counter = 0
+    while True:
+        x = int(hashlib.sha256(("%s|H|%d" % (ZK_SYSTEM, counter)).encode("utf-8")).hexdigest(), 16)
+        if x < P:
+            rhs = (x * x * x + A * x + B) % P
+            y = pow(rhs, (P + 1) // 4, P)
+            if y * y % P == rhs:
+                return counter, (x, P - y if y & 1 else y)
+        counter += 1
+
+
+def _zk_decode(h):
+    if not isinstance(h, str) or not _ZK_POINT.match(h):
+        raise ValueError("a point is 33 bytes, SEC1 compressed, lowercase hex")
+    x = int(h[2:], 16)
+    if x >= P:
+        raise ValueError("a point's x is not below p")
+    y = pow((x * x * x + A * x + B) % P, (P + 1) // 4, P)
+    if not _on_curve((x, y)):
+        raise ValueError("not a point on P-256")
+    if (y & 1) != (1 if h[1] == "3" else 0):
+        y = P - y
+    return x, y
+
+
+def _zk_int(v, what):
+    if isinstance(v, bool) or not isinstance(v, int) or abs(v) > _SAFE:
+        raise ValueError("%s is a whole number within +-(2^53 - 1)" % what)
+    return v
+
+
+def zk_model_digest(commitment):
+    return sha256_hex(canonical_record(commitment).encode("utf-8"))
+
+
+def zk_challenge(digest, inputs, score, t_hex):
+    h = hashlib.sha256(("%s|%s|%s|%d|%s" % (ZK_PROOF_FORMAT, digest, canonical_record(inputs), score, t_hex)).encode("utf-8")).digest()
+    return int.from_bytes(h[:16], "big")
+
+
+def verify_zk_linear(commitment, proof):
+    """True when the committed linear model gives proof["score"] for proof["input"]; otherwise (False, reason)."""
+    try:
+        if not isinstance(commitment, dict) or commitment.get("format") != ZK_MODEL_FORMAT:
+            return False, "the commitment is not %s" % ZK_MODEL_FORMAT
+        if not isinstance(proof, dict) or proof.get("format") != ZK_PROOF_FORMAT:
+            return False, "the proof is not %s" % ZK_PROOF_FORMAT
+        features = commitment.get("features")
+        weights = commitment.get("weights") or {}
+        if not isinstance(features, list) or not features or len(weights) != len(features):
+            return False, "the commitment does not name a weight per feature"
+        digest = zk_model_digest(commitment)
+        if proof.get("model_digest") != digest:
+            return False, "the proof is for another model"
+        inputs = proof.get("input")
+        if not isinstance(inputs, dict) or sorted(inputs) != sorted(features):
+            return False, "the input names exactly the model's features"
+        score = _zk_int(proof.get("score"), "the score")
+        z_hex = proof.get("z")
+        if not isinstance(z_hex, str) or not HEX64.match(z_hex) or int(z_hex, 16) >= N:
+            return False, "z is 32 bytes of lowercase hex below the group order"
+        cstar = _zk_decode(commitment.get("bias"))
+        for f in features:
+            cstar = _add(cstar, _mul(_zk_int(inputs[f], "input %s" % f) % N, _zk_decode(weights[f])))
+        t = _zk_decode(proof.get("t"))
+        e = zk_challenge(digest, inputs, score, proof["t"])
+        sg = _mul(score % N, G)
+        minus_sg = None if sg is None else (sg[0], (-sg[1]) % P)
+        right = _add(t, _mul(e, _add(cstar, minus_sg)))
+        left = _mul(int(z_hex, 16), zk_h_point()[1])
+        if left == right:
+            return True, "the committed model gives score %d for this input; nothing about its weights is shown" % score
+        return False, "the proof does not hold: this model does not give this score for this input, or the proof was altered"
+    except ValueError as e:
+        return False, str(e)
+
+
+# Zero-knowledge proofs for decision trees (docs/zk-tree.md).
+ZK_TREE_MODEL_FORMAT = "riskrouter-zk-tree-model|1"
+ZK_TREE_PROOF_FORMAT = "riskrouter-zk-tree-proof|1"
+_C128 = 1 << 128
+
+
+def _neg(pt):
+    return None if pt is None else (pt[0], (-pt[1]) % P)
+
+
+def verify_zk_tree(commitment, proof):
+    """(True, why) when the committed tree takes proof["path"] on proof["input"] to proof["output"]; else (False, why)."""
+    try:
+        if not isinstance(commitment, dict) or commitment.get("format") != ZK_TREE_MODEL_FORMAT:
+            return False, "the commitment is not %s" % ZK_TREE_MODEL_FORMAT
+        if not isinstance(proof, dict) or proof.get("format") != ZK_TREE_PROOF_FORMAT:
+            return False, "the proof is not %s" % ZK_TREE_PROOF_FORMAT
+        features, nodes, bits = commitment.get("features"), commitment.get("nodes"), commitment.get("bits")
+        if not isinstance(features, list) or not isinstance(nodes, list) or not nodes or not isinstance(bits, int) or not 8 <= bits <= 52:
+            return False, "the commitment is not a tree"
+        digest = zk_model_digest(commitment)
+        if proof.get("model_digest") != digest:
+            return False, "the proof is for another model"
+        inputs = proof.get("input")
+        if not isinstance(inputs, dict) or sorted(inputs) != sorted(features):
+            return False, "the input names exactly the model's features"
+        x = {f: _zk_int(inputs[f], "input %s" % f) for f in features}
+        output = _zk_int(proof.get("output"), "the output")
+        path, steps = proof.get("path"), proof.get("steps")
+        if not isinstance(path, list) or not path or path[0] != 0 or not isinstance(steps, list) or len(steps) != len(path) - 1:
+            return False, "the path does not start at the root or does not match the steps"
+        H = zk_h_point()[1]
+        pts, checks = [], []
+        for si, step in enumerate(steps):
+            node = nodes[path[si]] if isinstance(path[si], int) and 0 <= path[si] < len(nodes) else None
+            if not isinstance(node, dict) or "leaf" in node or step.get("node") != path[si]:
+                return False, "step %d is not at an inner node of the path" % si
+            left = path[si + 1] == node.get("left")
+            if not left and path[si + 1] != node.get("right"):
+                return False, "node %d has no child %s" % (path[si], path[si + 1])
+            if node.get("feature") not in x:
+                return False, "node %d tests an input that is not a feature" % path[si]
+            ct = _zk_decode(node["threshold"])
+            xg = _mul(x[node["feature"]] % N, G)
+            cd = _add(ct, _neg(xg)) if left else _add(_add(xg, _neg(G)), _neg(ct))
+            bl = step.get("bits")
+            if not isinstance(bl, list) or len(bl) != bits:
+                return False, "step %d does not have %d bits" % (si, bits)
+            total = None
+            for j, o in enumerate(bl):
+                b = _zk_decode(o["b"])
+                total = _add(total, _mul(1 << j, b))
+                pts += [o["b"], o["a0"], o["a1"]]
+                if not re.match(r"^[0-9a-f]{32}$", o.get("c0") or "") or not HEX64.match(o.get("z0") or "") or not HEX64.match(o.get("z1") or ""):
+                    return False, "step %d bit %d is malformed" % (si, j)
+                checks.append((b, _zk_decode(o["a0"]), _zk_decode(o["a1"]), int(o["c0"], 16), int(o["z0"], 16), int(o["z1"], 16)))
+            if total != cd:
+                return False, "step %d: the bits do not add up to the committed difference" % si
+        last = nodes[path[-1]] if isinstance(path[-1], int) and 0 <= path[-1] < len(nodes) else None
+        if not isinstance(last, dict) or "leaf" not in last:
+            return False, "the path does not end at a leaf"
+        leaf = proof.get("leaf") or {}
+        if not HEX64.match(leaf.get("z") or ""):
+            return False, "the leaf proof is malformed"
+        h = hashlib.sha256(("%s|%s|%s|%s|%d|%s|%s" % (ZK_TREE_PROOF_FORMAT, digest, canonical_record(inputs),
+                                                      ",".join(str(i) for i in path), output, ",".join(pts), leaf["t"])).encode("utf-8")).digest()
+        e = int.from_bytes(h[:16], "big")
+        minus_g = _neg(G)
+        for b, a0, a1, c0, z0, z1 in checks:
+            c1 = (e - c0) % _C128
+            if _mul(z0, H) != _add(a0, _mul(c0, b)) or _mul(z1, H) != _add(a1, _mul(c1, _add(b, minus_g))):
+                return False, "a comparison does not hold"
+        t = _zk_decode(leaf["t"])
+        right = _add(t, _mul(e, _add(_zk_decode(last["leaf"]), _neg(_mul(output % N, G)))))
+        if _mul(int(leaf["z"], 16), H) != right:
+            return False, "the leaf does not hold this output"
+        return True, "the committed tree, on this input, takes path %s to output %d; no threshold or other leaf is shown" % (" > ".join(str(i) for i in path), output)
+    except (ValueError, KeyError, TypeError) as err:
+        return False, str(err)
+
+
+# Zero-knowledge proofs for forests and boosted ensembles (docs/zk-forest.md).
+ZK_FOREST_MODEL_FORMAT = "riskrouter-zk-forest-model|1"
+ZK_FOREST_PROOF_FORMAT = "riskrouter-zk-forest-proof|1"
+
+
+def verify_zk_forest(commitment, proof):
+    """(True, why) when the committed forest gives proof["output"] for proof["input"]; else (False, why)."""
+    try:
+        if not isinstance(commitment, dict) or commitment.get("format") != ZK_FOREST_MODEL_FORMAT:
+            return False, "the commitment is not %s" % ZK_FOREST_MODEL_FORMAT
+        if not isinstance(proof, dict) or proof.get("format") != ZK_FOREST_PROOF_FORMAT:
+            return False, "the proof is not %s" % ZK_FOREST_PROOF_FORMAT
+        features, trees, bits = commitment.get("features"), commitment.get("trees"), commitment.get("bits")
+        if not isinstance(features, list) or not isinstance(trees, list) or not trees or not isinstance(bits, int) or not 8 <= bits <= 52:
+            return False, "the commitment is not a forest"
+        digest = zk_model_digest(commitment)
+        if proof.get("model_digest") != digest:
+            return False, "the proof is for another model"
+        inputs = proof.get("input")
+        if not isinstance(inputs, dict) or sorted(inputs) != sorted(features):
+            return False, "the input names exactly the model's features"
+        x = {f: _zk_int(inputs[f], "input %s" % f) for f in features}
+        output = _zk_int(proof.get("output"), "the output")
+        ptrees = proof.get("trees")
+        if not isinstance(ptrees, list) or len(ptrees) != len(trees):
+            return False, "the proof does not have one path per tree"
+        H = zk_h_point()[1]
+        pts, checks, paths = [], [], []
+        total = _zk_decode(commitment["base"])
+        for ti, tree in enumerate(trees):
+            nodes = tree.get("nodes") if isinstance(tree, dict) else None
+            path, steps = ptrees[ti].get("path"), ptrees[ti].get("steps")
+            if not isinstance(nodes, list) or not isinstance(path, list) or not path or path[0] != 0 or not isinstance(steps, list) or len(steps) != len(path) - 1:
+                return False, "tree %d: the path does not start at the root or does not match the steps" % ti
+            for si, step in enumerate(steps):
+                node = nodes[path[si]] if isinstance(path[si], int) and 0 <= path[si] < len(nodes) else None
+                if not isinstance(node, dict) or "leaf" in node or step.get("node") != path[si]:
+                    return False, "tree %d step %d is not at an inner node of the path" % (ti, si)
+                left = path[si + 1] == node.get("left")
+                if not left and path[si + 1] != node.get("right"):
+                    return False, "tree %d: node %d has no child %s" % (ti, path[si], path[si + 1])
+                if node.get("feature") not in x:
+                    return False, "tree %d: a node tests an input that is not a feature" % ti
+                ct = _zk_decode(node["threshold"])
+                xg = _mul(x[node["feature"]] % N, G)
+                cd = _add(ct, _neg(xg)) if left else _add(_add(xg, _neg(G)), _neg(ct))
+                bl = step.get("bits")
+                if not isinstance(bl, list) or len(bl) != bits:
+                    return False, "tree %d step %d does not have %d bits" % (ti, si, bits)
+                acc = None
+                for j, o in enumerate(bl):
+                    b = _zk_decode(o["b"])
+                    acc = _add(acc, _mul(1 << j, b))
+                    pts += [o["b"], o["a0"], o["a1"]]
+                    if not re.match(r"^[0-9a-f]{32}$", o.get("c0") or "") or not HEX64.match(o.get("z0") or "") or not HEX64.match(o.get("z1") or ""):
+                        return False, "tree %d step %d bit %d is malformed" % (ti, si, j)
+                    checks.append((b, _zk_decode(o["a0"]), _zk_decode(o["a1"]), int(o["c0"], 16), int(o["z0"], 16), int(o["z1"], 16)))
+                if acc != cd:
+                    return False, "tree %d step %d: the bits do not add up to the committed difference" % (ti, si)
+            last = nodes[path[-1]] if isinstance(path[-1], int) and 0 <= path[-1] < len(nodes) else None
+            if not isinstance(last, dict) or "leaf" not in last:
+                return False, "tree %d: the path does not end at a leaf" % ti
+            total = _add(total, _zk_decode(last["leaf"]))
+            paths.append(path)
+        sm = proof.get("sum") or {}
+        if not HEX64.match(sm.get("z") or ""):
+            return False, "the sum proof is malformed"
+        h = hashlib.sha256(("%s|%s|%s|%s|%d|%s|%s" % (ZK_FOREST_PROOF_FORMAT, digest, canonical_record(inputs),
+                                                      ";".join(",".join(str(i) for i in p) for p in paths), output, ",".join(pts), sm["t"])).encode("utf-8")).digest()
+        e = int.from_bytes(h[:16], "big")
+        minus_g = _neg(G)
+        for b, a0, a1, c0, z0, z1 in checks:
+            c1 = (e - c0) % _C128
+            if _mul(z0, H) != _add(a0, _mul(c0, b)) or _mul(z1, H) != _add(a1, _mul(c1, _add(b, minus_g))):
+                return False, "a comparison does not hold"
+        right = _add(_zk_decode(sm["t"]), _mul(e, _add(total, _neg(_mul(output % N, G)))))
+        if _mul(int(sm["z"], 16), H) != right:
+            return False, "the leaves reached and the base do not add up to this output"
+        return True, "the committed forest of %d trees gives output %d for this input; no threshold, leaf value or base is shown" % (len(trees), output)
+    except (ValueError, KeyError, TypeError, AttributeError) as err:
+        return False, str(err)
+
+
+# Multi-agent delegation chains (docs/delegation.md).
+DELEGATION_FORMAT = "riskrouter-delegation|1"
+TOOL_CALL_FORMAT = "riskrouter-tool-call|1"
+_AGENT = re.compile(r"^[0-9a-f]{16}\Z")
+_TOOL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+_DTS = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+
+
+def _unsigned(obj):
+    return {k: v for k, v in obj.items() if k != "signature"}
+
+
+def delegation_digest(obj):
+    """SHA-256 of the RFC 8785 form of a delegation or tool call, signature included."""
+    return sha256_hex(canonical_record(obj).encode("utf-8"))
+
+
+def _signed_by(obj, jwk):
+    try:
+        return ecdsa_p256_verify(jwk, canonical_record(_unsigned(obj)).encode("utf-8"), obj.get("signature", ""))
+    except Exception:
+        return False
+
+
+def verify_delegation_chain(call, delegations, roots=None):
+    """(True, chain, why) when the tool call rests on a chain of delegations back to a root (in roots, when given)."""
+    def no(why):
+        return False, [], why
+    try:
+        if not isinstance(call, dict) or call.get("format") != TOOL_CALL_FORMAT:
+            return no("not a %s statement" % TOOL_CALL_FORMAT)
+        key = call.get("agent_key") or {}
+        if not _AGENT.match(call.get("agent") or "") or signer_key_id(key) != call["agent"]:
+            return no("the call names an agent its key is not")
+        if not _signed_by(call, key):
+            return no("the call is not signed by the agent it names")
+        if not _TOOL.match(call.get("tool") or "") or not HEX64.match(call.get("arguments_digest") or "") \
+                or not HEX64.match(call.get("result_digest") or "") or not _DTS.match(call.get("called_at") or ""):
+            return no("the call is malformed")
+        by_digest = {delegation_digest(d): d for d in (delegations or [])}
+        chain, want, holder, tool, at, child = [], call.get("delegation"), call["agent"], call["tool"], call["called_at"], None
+        for hop in range(34):
+            if hop > 32:
+                return no("the chain is deeper than allowed or loops")
+            d = by_digest.get(want)
+            if d is None:
+                return no("delegation %s... is not among those shown" % str(want)[:16])
+            if d.get("format") != DELEGATION_FORMAT:
+                return no("a link is not a delegation")
+            if signer_key_id(d.get("issuer_key") or {"x": "", "y": ""}) != d.get("issuer") or not _signed_by(d, d.get("issuer_key") or {}):
+                return no("delegation %s... is not signed by the issuer it names" % want[:16])
+            if d.get("subject") != holder:
+                return no("delegation %s... was given to %s, not to %s" % (want[:16], d.get("subject"), holder))
+            scope = d.get("scope")
+            if not isinstance(scope, list) or tool not in scope:
+                return no("delegation %s... does not allow %s" % (want[:16], tool))
+            if child is not None and not all(t in scope for t in child["scope"]):
+                return no("a delegation below %s... allows tools this one does not" % want[:16])
+            if not _DTS.match(d.get("issued_at") or "") or not _DTS.match(d.get("not_after") or "") \
+                    or at < d["issued_at"] or at > d["not_after"]:
+                return no("%s falls outside the window of delegation %s..." % ("a delegation below" if child else "the call", want[:16]))
+            if child is not None and child["not_after"] > d["not_after"]:
+                return no("a delegation below %s... outlives it" % want[:16])
+            if child is not None and child.get("depth") != d.get("depth", -2) + 1:
+                return no("the depths do not follow each other")
+            chain.insert(0, {"digest": want, "issuer": d["issuer"], "subject": d["subject"], "depth": d.get("depth")})
+            if d.get("parent") == "root":
+                if d.get("depth") != 0:
+                    return no("a root delegation has depth 0")
+                if roots is not None and d["issuer"] not in roots:
+                    return no("the chain starts at %s, which is not a root you trust" % d["issuer"])
+                return True, chain, "%d delegation(s) back to root %s%s" % (len(chain), d["issuer"], "" if roots is not None else " (root not checked: pass --root)")
+            if not HEX64.match(d.get("parent") or ""):
+                return no("a parent is not a digest")
+            holder, at, child, want = d["issuer"], d["issued_at"], d, d["parent"]
+        return no("the chain is deeper than allowed or loops")
+    except (ValueError, KeyError, TypeError, AttributeError) as err:
+        return no(str(err))
+
+
+# Zero-knowledge regime checks (docs/zk-regime.md).
+PREDICATE_FORMAT = "riskrouter-zk-predicate|1"
+REGIME_BATCH_FORMAT = "riskrouter-zk-regime-batch|1"
+_WORD = {"le": "at most", "ge": "at least", "eq": "equal to"}
+
+
+# ------------------------------------------------------ ML-DSA (FIPS 204), verification only
+# Written separately from tools/mldsa.mjs and held to NIST's ACVP vectors (tests/mldsa.test.mjs).
+
+_MLDSA_Q = 8380417
+_MLDSA_PARAMS = {
+    "ML-DSA-44": dict(k=4, l=4, tau=39, lam=128, g1=1 << 17, g2=(8380417 - 1) // 88, beta=78, omega=80),
+    "ML-DSA-65": dict(k=6, l=5, tau=49, lam=192, g1=1 << 19, g2=(8380417 - 1) // 32, beta=196, omega=55),
+    "ML-DSA-87": dict(k=8, l=7, tau=60, lam=256, g1=1 << 19, g2=(8380417 - 1) // 32, beta=120, omega=75),
+}
+
+
+def _mldsa_zetas():
+    q = _MLDSA_Q
+    return [pow(1753, int("{:08b}".format(i)[::-1], 2), q) for i in range(256)]
+
+
+_MLDSA_Z = _mldsa_zetas()
+
+
+def _mldsa_ntt(a):
+    q, w, m, ln = _MLDSA_Q, list(a), 0, 128
+    while ln >= 1:
+        for start in range(0, 256, 2 * ln):
+            m += 1
+            z = _MLDSA_Z[m]
+            for j in range(start, start + ln):
+                t = z * w[j + ln] % q
+                w[j + ln] = (w[j] - t) % q
+                w[j] = (w[j] + t) % q
+        ln //= 2
+    return w
+
+
+def _mldsa_intt(a):
+    q, w, m, ln = _MLDSA_Q, list(a), 256, 1
+    while ln < 256:
+        for start in range(0, 256, 2 * ln):
+            m -= 1
+            z = q - _MLDSA_Z[m]
+            for j in range(start, start + ln):
+                t = w[j]
+                w[j] = (t + w[j + ln]) % q
+                w[j + ln] = z * (t - w[j + ln]) % q
+        ln *= 2
+    return [x * 8347681 % q for x in w]
+
+
+def _mldsa_bits_to_ints(data, width, count):
+    v = int.from_bytes(data, "little")
+    mask = (1 << width) - 1
+    return [(v >> (width * i)) & mask for i in range(count)]
+
+
+def _mldsa_ints_to_bits(values, width):
+    v = 0
+    for i, x in enumerate(values):
+        v |= x << (width * i)
+    return v.to_bytes(len(values) * width // 8, "little")
+
+
+def _mldsa_sample_in_ball(seed, tau):
+    out = hashlib.shake_256(seed).digest(8 + 1024)
+    signs = int.from_bytes(out[:8], "little")
+    c, pos = [0] * 256, 8
+    for i in range(256 - tau, 256):
+        while True:
+            if pos >= len(out):
+                out = hashlib.shake_256(seed).digest(len(out) * 2)
+            j = out[pos]
+            pos += 1
+            if j <= i:
+                break
+        c[i] = c[j]
+        c[j] = _MLDSA_Q - 1 if (signs >> (i + tau - 256)) & 1 else 1
+    return c
+
+
+def _mldsa_matrix_entry(rho, r, s):
+    seed = rho + bytes([s, r])
+    n, out, coeffs, pos = 840, None, [], 0
+    out = hashlib.shake_128(seed).digest(n)
+    while len(coeffs) < 256:
+        if pos + 3 > len(out):
+            out = hashlib.shake_128(seed).digest(len(out) * 2)
+        c = out[pos] | (out[pos + 1] << 8) | ((out[pos + 2] & 0x7F) << 16)
+        pos += 3
+        if c < _MLDSA_Q:
+            coeffs.append(c)
+    return coeffs
+
+
+def _mldsa_decompose(r, g2):
+    q = _MLDSA_Q
+    r = r % q
+    r0 = r % (2 * g2)
+    if r0 > g2:
+        r0 -= 2 * g2
+    if r - r0 == q - 1:
+        return 0, r0 - 1
+    return (r - r0) // (2 * g2), r0
+
+
+def verify_mldsa(parameter_set, public_key, message, signature, context=b"", mu=None, internal=False):
+    """Pure ML-DSA verification (FIPS 204, Algorithms 3 and 8). internal=True takes message as M'
+    itself; mu, when given, replaces H(tr || M')."""
+    p = _MLDSA_PARAMS.get(parameter_set)
+    if p is None or len(context) > 255:
+        return False
+    q, k, l = _MLDSA_Q, p["k"], p["l"]
+    g1, g2, omega = p["g1"], p["g2"], p["omega"]
+    if len(public_key) != 32 + 320 * k:
+        return False
+    cl = p["lam"] // 4
+    zw = 1 + (g1 - 1).bit_length()
+    if len(signature) != cl + l * 32 * zw + omega + k:
+        return False
+    rho = public_key[:32]
+    t1 = [_mldsa_bits_to_ints(public_key[32 + 320 * i:32 + 320 * (i + 1)], 10, 256) for i in range(k)]
+    c_tilde = signature[:cl]
+    z = []
+    for i in range(l):
+        raw = _mldsa_bits_to_ints(signature[cl + i * 32 * zw:cl + (i + 1) * 32 * zw], zw, 256)
+        z.append([g1 - x for x in raw])
+    y = signature[cl + l * 32 * zw:]
+    h, idx = [[0] * 256 for _ in range(k)], 0
+    for i in range(k):
+        end = y[omega + i]
+        if end < idx or end > omega:
+            return False
+        first = idx
+        while idx < end:
+            if idx > first and y[idx - 1] >= y[idx]:
+                return False
+            h[i][y[idx]] = 1
+            idx += 1
+    if any(y[i] for i in range(idx, omega)):
+        return False
+    if max(abs(c) for poly in z for c in poly) >= g1 - p["beta"]:
+        return False
+    if mu is None:
+        m_prime = message if internal else bytes([0, len(context)]) + context + message
+        mu = hashlib.shake_256(hashlib.shake_256(public_key).digest(64) + m_prime).digest(64)
+    c_hat = _mldsa_ntt(_mldsa_sample_in_ball(c_tilde, p["tau"]))
+    z_hat = [_mldsa_ntt([c % q for c in poly]) for poly in z]
+    m = (q - 1) // (2 * g2)
+    w1_bytes = b""
+    for r in range(k):
+        acc = [0] * 256
+        for s in range(l):
+            a = _mldsa_matrix_entry(rho, r, s)
+            acc = [(acc[j] + a[j] * z_hat[s][j]) % q for j in range(256)]
+        t1_hat = _mldsa_ntt([(c << 13) % q for c in t1[r]])
+        w = _mldsa_intt([(acc[j] - c_hat[j] * t1_hat[j]) % q for j in range(256)])
+        w1 = []
+        for j in range(256):
+            r1, r0 = _mldsa_decompose(w[j], g2)
+            if h[r][j]:
+                r1 = (r1 + 1) % m if r0 > 0 else (r1 - 1) % m
+            w1.append(r1)
+        w1_bytes += _mldsa_ints_to_bits(w1, (m - 1).bit_length())
+    return hmac.compare_digest(hashlib.shake_256(mu + w1_bytes).digest(cl), c_tilde)
+
+
+PQ_KEY_FORMAT = "riskrouter-pq-key|1"
+PQ_HEAD_FORMAT = "riskrouter-pq-head|1"
+
+
+def verify_pq_head(doc, pq_key, published=None, bundle=None, consistency=None):
+    """A post-quantum cosignature of a head (docs/post-quantum.md). Returns a list of (ok, line);
+    ok is None for a line that was not checked."""
+    out = []
+    if not isinstance(doc, dict) or doc.get("format") != PQ_HEAD_FORMAT:
+        return [(False, "not a %s cosignature" % PQ_HEAD_FORMAT)]
+    if not isinstance(pq_key, dict) or pq_key.get("format") != PQ_KEY_FORMAT or pq_key.get("algorithm") != "ML-DSA-65":
+        return [(False, "the key is not a %s ML-DSA-65 key" % PQ_KEY_FORMAT)]
+    if doc.get("algorithm") != "ML-DSA-65":
+        return [(False, "the cosignature does not use ML-DSA-65")]
+    try:
+        pk = base64.b64decode(pq_key.get("public_key", ""), validate=True)
+        sig = base64.b64decode(doc.get("signature", ""), validate=True)
+    except (ValueError, TypeError):
+        return [(False, "the key or the signature is not base64")]
+    if hashlib.sha256(pk).hexdigest()[:16] != pq_key.get("key_id"):
+        return [(False, "the key file's key_id is not its key's")]
+    if doc.get("key_id") != pq_key.get("key_id"):
+        return [(False, "the cosignature names another key")]
+    h = doc.get("head") or {}
+    if not isinstance(h.get("tree_size"), int) or isinstance(h.get("tree_size"), bool) or h["tree_size"] < 1 \
+            or not HEX64.match(str(h.get("root_hash", ""))) or not isinstance(h.get("timestamp"), str):
+        return [(False, "the head is malformed")]
+    if doc.get("payload") != head_payload(h):
+        return [(False, "the payload is not the one the head produces")]
+    if not verify_mldsa("ML-DSA-65", pk, doc["payload"].encode("utf-8"), sig, context=PQ_HEAD_FORMAT.encode("utf-8")):
+        return [(False, "the ML-DSA-65 signature does not verify")]
+    out.append((True, "pq-head: ML-DSA-65 (FIPS 204) signature by key %s on head %d: post-quantum" % (doc["key_id"], h["tree_size"])))
+    if published is not None:
+        r = verify_head_signature(h, doc.get("head_signature"), published)
+        out.append((r["ok"], "pq-head: the head's ECDSA P-256 signature verifies too" if r["ok"] else "pq-head: " + r["reason"]))
+    if bundle is not None:
+        bh = (bundle.get("proof") or {}).get("head") or bundle.get("head") or {}
+        if not isinstance(bh.get("tree_size"), int) or not HEX64.match(str(bh.get("root_hash", ""))):
+            out.append((False, "pq-head: the bundle carries no head"))
+        elif bh["tree_size"] == h["tree_size"]:
+            same = bh["root_hash"] == h["root_hash"]
+            out.append((same, "pq-head: the bundle's proof ends at this cosigned head" if same
+                        else "pq-head: the bundle's head has the same size and a different root: two histories"))
+        elif bh["tree_size"] > h["tree_size"]:
+            out.append((False, "pq-head: the bundle's head is later than this cosigned head; use a later cosignature"))
+        elif consistency is None:
+            out.append((False, "pq-head: the bundle's head is earlier: pass the log's consistency proof between them (--consistency)"))
+        else:
+            first, second = consistency.get("first"), consistency.get("second")
+            ok = first == bh["tree_size"] and second == h["tree_size"] and isinstance(consistency.get("proof"), list) \
+                and verify_consistency(first, second, bh["root_hash"], h["root_hash"], consistency["proof"])
+            out.append((bool(ok), "pq-head: the bundle's head %d is an earlier state of the cosigned head %d" % (bh["tree_size"], h["tree_size"]) if ok
+                        else "pq-head: the consistency proof does not tie the bundle's head to the cosigned one"))
+    return out
+
+
+GATE_FORMAT = "riskrouter-gate|1"
+
+
+def verify_gate(doc, published=None):
+    """Seal before act (docs/seal-before-act.md): the intent's receipt, the outcome's, and that the
+    intent was in the log before the outcome, under the same key. Returns [(ok, line), ...]."""
+    i, o = doc.get("intent") or {}, doc.get("outcome") or {}
+    lines = [(ok, "intent: " + line) for ok, line in verify_record_bundle(i, published)]
+    lines += [(ok, "outcome: " + line) for ok, line in verify_record_bundle(o, published)]
+    ie, oe = (i.get("proof") or {}).get("entry") or {}, (o.get("proof") or {}).get("entry") or {}
+    ir, orec = i.get("record") or {}, o.get("record") or {}
+    if ir.get("kind") != "ai.action-intent" or orec.get("kind") != "ai.action-outcome":
+        lines.append((False, "gate: the files are not an ai.action-intent and an ai.action-outcome"))
+    elif orec.get("intent_digest") != ie.get("record_digest"):
+        lines.append((False, "gate: the outcome does not name this intent"))
+    elif orec.get("action_id") != ir.get("action_id"):
+        lines.append((False, "gate: the intent and the outcome are of different actions"))
+    elif ie.get("distributor_id") != oe.get("distributor_id"):
+        lines.append((False, "gate: the intent and the outcome were recorded under different keys"))
+    elif not (isinstance(ie.get("leaf_index"), int) and isinstance(oe.get("leaf_index"), int) and ie["leaf_index"] < oe["leaf_index"]):
+        lines.append((False, "gate: the outcome is not after the intent in the log"))
+    else:
+        lines.append((True, "gate: action %s was sealed as intent at leaf %d before its outcome (%s) at leaf %d"
+                      % (ir.get("action_id"), ie["leaf_index"], orec.get("status"), oe["leaf_index"])))
+    return lines
+
+
+SCITT_LINK_FORMAT = "riskrouter-scitt-link|1"
+SCITT_LINK_BUNDLE_FORMAT = "riskrouter-scitt-link-bundle|1"
+_RELATIONS = ("derived-from", "depends-on", "attests", "supersedes", "responds-to")
+
+
+def _registrations(ts_bytes, keyrings, want_log=None):
+    """Receipts of a Transparent Statement that verify with the keys of the log each names."""
+    _, prot, unprot, payload, _ = _sign1(ts_bytes)
+    receipts = unprot.get(394) if isinstance(unprot, dict) else None
+    if not isinstance(receipts, list) or not receipts:
+        raise ValueError("carries no receipt (unprotected header 394)")
+    found, problems = [], []
+    for rc in receipts:
+        try:
+            issuer = (_sign1(rc)[1].get(15) or {}).get(1)
+        except ValueError:
+            issuer = None
+        if want_log and issuer != want_log:
+            problems.append("a receipt from %s, not %s" % (issuer, want_log))
+            continue
+        if issuer not in keyrings:
+            problems.append("a receipt from %s, whose keys were not given" % issuer)
+            continue
+        r = verify_receipt(rc, keyrings[issuer], ts_bytes)
+        if r["ok"]:
+            found.append((issuer, r["leaf_index"]))
+        else:
+            problems.append("%s: %s" % (issuer, r["reason"]))
+    return prot, payload, statement_digest(ts_bytes), found, problems
+
+
+def verify_scitt_link(doc, keyrings):
+    """A link between Signed Statements across logs (docs/scitt-links.md). keyrings: {log host: keys}."""
+    out = []
+    link = doc.get("link") or {}
+    targets = link.get("targets")
+    if doc.get("format") != SCITT_LINK_BUNDLE_FORMAT or link.get("format") != SCITT_LINK_FORMAT or link.get("relation") not in _RELATIONS \
+            or not isinstance(targets, list) or not 1 <= len(targets) <= 32 \
+            or not all(isinstance(t, dict) and set(t) == {"log", "statement_digest"} and HEX64.match(str(t["statement_digest"])) for t in targets) \
+            or set(link) - {"format", "relation", "targets", "subject_digest"}:
+        return [(False, "scitt-link: not a well-formed riskrouter-scitt-link-bundle|1")]
+    try:
+        prot, payload, _, found, problems = _registrations(base64.b64decode(doc.get("statement", "")), keyrings)
+    except ValueError as e:
+        return [(False, "scitt-link: the linking statement: %s" % e)]
+    want = hashlib.sha256(canonical_record(link).encode("utf-8")).digest()
+    if prot.get(258) != -16 or payload != want:
+        return [(False, "scitt-link: the linking statement's payload is not SHA-256 of this link record")]
+    if not found:
+        return [(False, "scitt-link: no receipt of the linking statement verifies (%s)" % "; ".join(problems))]
+    out.append((True, "scitt-link: the linking statement is registered in %s and commits to this link record"
+                 % ", ".join("%s at leaf %d" % f for f in found)))
+    shown = []
+    for t in doc.get("targets") or []:
+        try:
+            shown.append(_registrations(base64.b64decode(t), keyrings))
+        except ValueError:
+            continue
+    for target in targets:
+        match = next((r for r in shown if r[2] == target["statement_digest"]), None)
+        if match is None:
+            out.append((False, "scitt-link: no statement with digest %s... is in the bundle" % target["statement_digest"][:16]))
+            continue
+        in_log = [f for f in match[3] if f[0] == target["log"]]
+        out.append((bool(in_log), "scitt-link: %s a statement registered in %s at leaf %d" % (link["relation"], target["log"], in_log[0][1]) if in_log
+                    else "scitt-link: no receipt from %s verifies for statement %s..." % (target["log"], target["statement_digest"][:16])))
+    return out
+
+
+TPM_QUOTE_FORMAT = "riskrouter-tpm-quote|1"
+TPM_QUOTE_SET_FORMAT = "riskrouter-tpm-quotes|1"
+
+
+def _tpm_attest(buf):
+    """TPMS_ATTEST of a quote (TPM 2.0 Part 2, 10.12.12): (extra_data, clock, reset_count, restart_count, safe)."""
+    import struct
+    o = [0]
+
+    def take(n):
+        if o[0] + n > len(buf):
+            raise ValueError("the attestation ends early")
+        v = buf[o[0]:o[0] + n]
+        o[0] += n
+        return v
+
+    def b2():
+        return take(struct.unpack(">H", take(2))[0])
+    if struct.unpack(">I", take(4))[0] != 0xFF544347 or struct.unpack(">H", take(2))[0] != 0x8018:
+        raise ValueError("not a TPM quote")
+    b2()                                       # qualified signer
+    extra = b2()
+    clock, reset, restart, safe = struct.unpack(">QIIB", take(17))
+    take(8)                                    # firmware version
+    for _ in range(struct.unpack(">I", take(4))[0]):
+        take(2)
+        take(take(1)[0])
+    b2()                                       # PCR digest
+    if o[0] != len(buf):
+        raise ValueError("the attestation has bytes after its end")
+    return extra, clock, reset, restart, safe
+
+
+def _tpm_signature(buf):
+    import struct
+    if len(buf) < 8 or struct.unpack(">HH", buf[:4]) != (0x0018, 0x000B):
+        raise ValueError("not an ECDSA SHA-256 TPM signature")
+    rl = struct.unpack(">H", buf[4:6])[0]
+    r = buf[6:6 + rl]
+    sl = struct.unpack(">H", buf[6 + rl:8 + rl])[0]
+    s = buf[8 + rl:8 + rl + sl]
+    if 8 + rl + sl != len(buf) or rl > 32 or sl > 32:
+        raise ValueError("the signature is malformed")
+    return r.rjust(32, b"\0") + s.rjust(32, b"\0")
+
+
+def verify_tpm_quotes(quotes, ak):
+    """A run of TPM quotes over journal checkpoints (docs/tpm-journal.md): each by the pinned AK, each over the head it
+    names, the TPM's clock only moving forward in line order. Returns [(ok, line)]."""
+    out, prev = [], None
+    for q in sorted(quotes, key=lambda x: x.get("n", -1)):
+        n = q.get("n")
+        if q.get("format") != TPM_QUOTE_FORMAT:
+            return out + [(False, "tpm: not a riskrouter-tpm-quote|1 file")]
+        if (q.get("ak") or {}).get("x") != ak.get("x") or (q.get("ak") or {}).get("y") != ak.get("y"):
+            return out + [(False, "tpm: the quote of line %s names another AK than the one pinned" % n)]
+        try:
+            attest = base64.b64decode(q.get("attest", ""), validate=True)
+            extra, clock, reset, restart, safe = _tpm_attest(attest)
+            sig = _tpm_signature(base64.b64decode(q.get("signature", ""), validate=True))
+        except ValueError as e:
+            return out + [(False, "tpm: the quote of line %s: %s" % (n, e))]
+        if not ecdsa_p256_verify(ak, attest, base64.b64encode(sig).decode("ascii")):
+            return out + [(False, "tpm: the quote of line %s is not signed by the pinned AK" % n)]
+        want = hashlib.sha256(("riskrouter-tpm-checkpoint|1|%s|%s|%s" % (q.get("journal_id"), n, q.get("head"))).encode("utf-8")).digest()
+        if extra != want:
+            return out + [(False, "tpm: the quote of line %s is over another head than the one it names" % n)]
+        if prev is not None and (reset < prev[0] or (reset == prev[0] and clock <= prev[1])):
+            return out + [(False, "tpm: the TPM's clock ran backwards between the quotes of lines %s and %s" % (prev[2], n))]
+        out.append((True, "tpm: line %s quoted by the TPM at clock %d ms (reset %d, restart %d)" % (n, clock, reset, restart)))
+        prev = (reset, clock, n)
+    if not out:
+        return [(False, "tpm: no quote")]
+    return out
+
+
+def _bundle_lines(b, tag, published):
+    return [(ok, "%s: %s" % (tag, line)) for ok, line in verify_record_bundle(b or {}, published)]
+
+
+def _entry(b):
+    return ((b or {}).get("proof") or {}).get("entry") or {}
+
+
+def verify_escrow_file(doc, published=None):
+    """Escrow evidence (docs/escrow-and-parametric.md): every release against the terms it names."""
+    out = _bundle_lines(doc.get("terms"), "terms", published)
+    t, te = (doc.get("terms") or {}).get("record") or {}, _entry(doc.get("terms"))
+    if t.get("kind") != "escrow.terms" or not isinstance(t.get("amount_cents"), int):
+        return out + [(False, "escrow: the terms are not an escrow.terms record")]
+    paid, bad = 0, False
+    for b in sorted(doc.get("releases") or [], key=lambda x: _entry(x).get("leaf_index", 0)):
+        r, e = b.get("record") or {}, _entry(b)
+        out += _bundle_lines(b, "release %s" % r.get("record_id"), published)
+        why = ("is not an escrow.release" if r.get("kind") != "escrow.release"
+               else "is of another escrow" if r.get("escrow_ref") != t.get("escrow_ref")
+               else "names other terms than these" if r.get("terms_digest") != te.get("record_digest")
+               else "was sealed under another key than the terms" if e.get("distributor_id") != te.get("distributor_id")
+               else "was sealed before the terms" if not e.get("leaf_index", -1) > te.get("leaf_index", 0)
+               else "has no whole amount in cents" if not isinstance(r.get("amount_cents"), int) or r["amount_cents"] < 0 else None)
+        if why:
+            out.append((False, "escrow: release %s %s" % (r.get("record_id"), why)))
+            bad = True
+            continue
+        if r.get("decision") in ("released", "returned"):
+            paid += r["amount_cents"]
+        if paid > t["amount_cents"]:
+            out.append((False, "escrow: release %s takes the total paid out to %d cents, more than the %d held" % (r.get("record_id"), paid, t["amount_cents"])))
+            bad = True
+    if not bad:
+        out.append((True, "escrow %s: %d of %d %s cents paid out, never more than held" % (t.get("escrow_ref"), paid, t["amount_cents"], t.get("currency"))))
+    return out
+
+
+def verify_parametric_file(doc, published=None):
+    """Parametric triggers (docs/escrow-and-parametric.md): the result recomputed from the sealed observations."""
+    out = _bundle_lines(doc.get("terms"), "terms", published)
+    for o in doc.get("observations") or []:
+        out += _bundle_lines(o, "observation", published)
+    out += _bundle_lines(doc.get("evaluation"), "evaluation", published)
+    t, te = (doc.get("terms") or {}).get("record") or {}, _entry(doc.get("terms"))
+    ev, ee = (doc.get("evaluation") or {}).get("record") or {}, _entry(doc.get("evaluation"))
+    obs = {_entry(b).get("record_digest"): b for b in doc.get("observations") or []}
+    used = [obs.get(d) for d in ev.get("observation_digests") or []]
+    if t.get("kind") != "parametric.terms" or ev.get("kind") != "parametric.evaluation":
+        return out + [(False, "parametric: not a parametric.terms and a parametric.evaluation")]
+    if ev.get("terms_digest") != te.get("record_digest") or ev.get("policy_ref") != t.get("policy_ref"):
+        return out + [(False, "parametric: the evaluation names other terms")]
+    if not used or any(b is None for b in used):
+        return out + [(False, "parametric: an observation the evaluation used is not in the file")]
+    recs = [b.get("record") or {} for b in used]
+    if any(r.get("kind") != "parametric.observation" or r.get("policy_ref") != t.get("policy_ref") or r.get("index_ref") != t.get("index_ref")
+           or r.get("unit") != t.get("unit") for r in recs):
+        return out + [(False, "parametric: an observation is of another policy, index or unit")]
+    if any(not (t.get("window_from") <= r.get("observed_at", "") <= t.get("window_to")) for r in recs):
+        return out + [(False, "parametric: an observation falls outside the terms' window")]
+    if any(_entry(b).get("distributor_id") != ee.get("distributor_id") for b in [doc.get("terms")] + used):
+        return out + [(False, "parametric: the records were sealed under different keys")]
+    if not te.get("leaf_index", 1 << 62) < ee.get("leaf_index", -1) or any(not _entry(b).get("leaf_index", 1 << 62) < ee.get("leaf_index", -1) for b in used):
+        return out + [(False, "parametric: the terms or an observation were sealed after the evaluation")]
+    vals = [r["value"] for r in recs]
+    value = max(vals) if t.get("aggregate") == "max" else min(vals) if t.get("aggregate") == "min" else sum(vals)
+    triggered = value >= t["threshold"] if t.get("op") == "ge" else value <= t["threshold"]
+    if value != ev.get("value") or triggered != ev.get("triggered"):
+        return out + [(False, "parametric: the sealed observations give %s, %s; the evaluation says %s, %s" % (value, triggered, ev.get("value"), ev.get("triggered")))]
+    return out + [(True, "parametric %s: %s of %d sealed observation(s) is %d %s: %s, as the evaluation says"
+                   % (t.get("policy_ref"), t.get("aggregate"), len(used), value, t.get("unit"), "triggered" if triggered else "not triggered"))]
+
+
+def verify_succession(doc, predecessor, successor):
+    """Log succession without handing over keys (docs/succession.md). Returns [(ok, line)]."""
+    if doc.get("format") != "riskrouter-succession-file|1":
+        return [(False, "succession: not a riskrouter-succession-file|1")]
+    s = doc.get("succession") or {}
+    out = [(ok, "successor: " + line) for ok, line in verify_record_bundle(s, successor)]
+    if not all(ok for ok, _ in out):
+        return out
+    rec = s.get("record") or {}
+    fh = rec.get("final_head") or {}
+    if rec.get("kind") != "log.succession" or not isinstance(fh.get("tree_size"), int) or not HEX64.match(str(fh.get("root_hash", ""))):
+        return out + [(False, "succession: the successor's record is not a log.succession")]
+    sig = verify_head_signature(fh, rec.get("final_head_signature"), predecessor)
+    if not sig["ok"]:
+        return out + [(False, "succession: the final head is not signed by the old log's key (%s)" % sig["reason"])]
+    out.append((True, "succession: the old log's final head of %d entries is signed by its own key" % fh["tree_size"]))
+    r = doc.get("receipt") or {}
+    lines = [(ok, "receipt: " + line) for ok, line in verify_record_bundle(r, predecessor)]
+    out += lines
+    if not all(ok for ok, _ in lines):
+        return out
+    rh = (r.get("proof") or {}).get("head") or {}
+    n = fh["tree_size"]
+    if rh.get("tree_size", n + 1) > n:
+        return out + [(False, "succession: the receipt's head is later than the final head")]
+    if rh["tree_size"] == n:
+        if rh.get("root_hash") != fh["root_hash"]:
+            return out + [(False, "succession: the receipt's head has the final size and another root: two histories")]
+    else:
+        c = doc.get("consistency") or {}
+        if c.get("first") != rh["tree_size"] or c.get("second") != n or not isinstance(c.get("proof"), list) \
+                or not verify_consistency(rh["tree_size"], n, rh.get("root_hash"), fh["root_hash"], c["proof"]):
+            return out + [(False, "succession: the receipt's head is not shown to be an earlier state of the final head")]
+    return out + [(True, "succession: the record is in the old log's final state, which the successor sealed; nobody held the old log's keys")]
+
+
+def verify_zk_predicate(proof):
+    """(True, why) when the committed value meets the rule the proof states; else (False, why)."""
+    try:
+        if not isinstance(proof, dict) or proof.get("format") != PREDICATE_FORMAT:
+            return False, "not a %s proof" % PREDICATE_FORMAT
+        op, bits, context = proof.get("op"), proof.get("bits"), proof.get("context")
+        if op not in _WORD:
+            return False, "op is le, ge or eq"
+        if not isinstance(bits, int) or isinstance(bits, bool) or not 1 <= bits <= 52:
+            return False, "bits is a whole number from 1 to 52"
+        if not isinstance(context, str) or not HEX64.match(context):
+            return False, "context is not a record digest"
+        bound = _zk_int(proof.get("bound"), "the bound")
+        c_hex = proof.get("commitment")
+        C = _zk_decode(c_hex)
+        H = zk_h_point()[1]
+        bG = _mul(bound % N, G)
+        if op == "eq":
+            eq = proof.get("eq_proof") or {}
+            if not HEX64.match(eq.get("z") or ""):
+                return False, "the equality proof is malformed"
+            h = hashlib.sha256(("%s|%s|%s|%d|%d|%s||%s" % (PREDICATE_FORMAT, c_hex, op, bound, bits, context, eq.get("t"))).encode("utf-8")).digest()
+            e = int.from_bytes(h[:16], "big")
+            ok = _mul(int(eq["z"], 16), H) == _add(_zk_decode(eq["t"]), _mul(e, _add(C, _neg(bG))))
+            return (True, "the committed value is %s %d; the value itself is not shown" % (_WORD[op], bound)) if ok else (False, "the proof does not hold")
+        cd = _add(bG, _neg(C)) if op == "le" else _add(C, _neg(bG))
+        bl = proof.get("bits_proof")
+        if not isinstance(bl, list) or len(bl) != bits:
+            return False, "the range proof does not have %d bits" % bits
+        acc, pts, checks = None, [], []
+        for j, o in enumerate(bl):
+            b = _zk_decode(o["b"])
+            acc = _add(acc, _mul(1 << j, b))
+            pts += [o["b"], o["a0"], o["a1"]]
+            if not re.match(r"^[0-9a-f]{32}$", o.get("c0") or "") or not HEX64.match(o.get("z0") or "") or not HEX64.match(o.get("z1") or ""):
+                return False, "bit %d is malformed" % j
+            checks.append((b, _zk_decode(o["a0"]), _zk_decode(o["a1"]), int(o["c0"], 16), int(o["z0"], 16), int(o["z1"], 16)))
+        if acc != cd:
+            return False, "the bits do not add up to the committed difference"
+        h = hashlib.sha256(("%s|%s|%s|%d|%d|%s|%s|" % (PREDICATE_FORMAT, c_hex, op, bound, bits, context, ",".join(pts))).encode("utf-8")).digest()
+        e = int.from_bytes(h[:16], "big")
+        for b, a0, a1, c0, z0, z1 in checks:
+            c1 = (e - c0) % _C128
+            if _mul(z0, H) != _add(a0, _mul(c0, b)) or _mul(z1, H) != _add(a1, _mul(c1, _add(b, _neg(G)))):
+                return False, "the proof does not hold"
+        return True, "the committed value is %s %d; the value itself is not shown" % (_WORD[op], bound)
+    except (ValueError, KeyError, TypeError, AttributeError) as err:
+        return False, str(err)
+
+
+def verify_regime_batch(batch, published=None):
+    """(passed, total, [failure lines]) for a regime batch: each item a disclosure of one commitment field and its proof."""
+    if not isinstance(batch, dict) or batch.get("format") != REGIME_BATCH_FORMAT:
+        return 0, 0, ["not a %s batch" % REGIME_BATCH_FORMAT]
+    rule = batch.get("rule") or {}
+    field, op, bound, bits = rule.get("field"), rule.get("op"), rule.get("bound"), rule.get("bits")
+    items = batch.get("items") if isinstance(batch.get("items"), list) else []
+    passed, failures, seen = 0, [], set()
+    for i, item in enumerate(items):
+        problems = []
+        disclosure, proof = (item or {}).get("disclosure") or {}, (item or {}).get("proof") or {}
+        for ok, line in verify_disclosure(disclosure, published):
+            if not ok:
+                problems.append(line)
+        shown = ((disclosure.get("disclosed") or {}).get(field) or {}).get("value")
+        try:
+            digest = record_digest(disclosure.get("salt_hex"), disclosure.get("record"))
+        except (ValueError, TypeError):
+            digest = None
+        if proof.get("commitment") != shown:
+            problems.append("the proof is not over the record's %s" % field)
+        if proof.get("context") != digest:
+            problems.append("the proof is bound to another record")
+        if proof.get("op") != op or proof.get("bound") != bound or proof.get("bits") != bits:
+            problems.append("the proof checks another rule")
+        if digest and digest in seen:
+            problems.append("the same record appears twice")
+        if digest:
+            seen.add(digest)
+        ok, why = verify_zk_predicate(proof)
+        if not ok:
+            problems.append(why)
+        if problems:
+            failures.append("item %d: %s" % (i + 1, "; ".join(str(p) for p in problems)))
+        else:
+            passed += 1
+    return passed, len(items), failures
 
 
 def sealed_record(record, secret_hex):
@@ -1756,6 +2714,84 @@ def main(argv):
         if published is not None and not saved and doc.get("head"):
             s = verify_head_signature(doc["head"], doc.get("signature"), published)
             report(s["ok"], "we signed that head" if s["ok"] else s["reason"])
+    elif fmt == "riskrouter-zk-linear-proof|1":
+        model_path = _arg(argv, "--model")
+        if not model_path:
+            print("a zero-knowledge proof is checked against the model's commitment: pass --model commitment.json", file=sys.stderr)
+            return 2
+        ok, why = verify_zk_linear(_load(model_path), doc)
+        report(ok, "zk-linear: " + why)
+    elif fmt == "riskrouter-zk-tree-proof|1":
+        model_path = _arg(argv, "--model")
+        if not model_path:
+            print("a zero-knowledge proof is checked against the model's commitment: pass --model commitment.json", file=sys.stderr)
+            return 2
+        ok, why = verify_zk_tree(_load(model_path), doc)
+        report(ok, "zk-tree: " + why)
+    elif fmt == "riskrouter-zk-regime-batch|1":
+        passed, total, failures = verify_regime_batch(doc, published)
+        for f in failures:
+            report(False, "zk-regime: " + f)
+        rule = doc.get("rule") or {}
+        report(passed == total and total > 0, "zk-regime: %d of %d sealed records have %s %s %s; no value is shown"
+               % (passed, total, rule.get("field"), _WORD.get(rule.get("op"), rule.get("op")), rule.get("bound")))
+    elif fmt == SCITT_LINK_BUNDLE_FORMAT:
+        keyrings = {}
+        for spec in _args(argv, "--log"):
+            host, _, loc = spec.partition("=")
+            keyrings[host] = load_keyring(loc)
+        if not keyrings:
+            print("a link is checked against each log's keys: pass --log <host>=<key file or dir> for every log", file=sys.stderr)
+            return 2
+        for ok, line in verify_scitt_link(doc, keyrings):
+            report(ok, line)
+    elif fmt == TPM_QUOTE_SET_FORMAT:
+        ak_path = _arg(argv, "--ak")
+        if not ak_path:
+            print("TPM quotes are checked against the AK you pinned at enrollment: pass --ak ak.json (a P-256 JWK)", file=sys.stderr)
+            return 2
+        for ok, line in verify_tpm_quotes(doc.get("quotes") or [], _load(ak_path)):
+            report(ok, line)
+    elif fmt in ("riskrouter-escrow-file|1", "riskrouter-parametric-file|1"):
+        check = verify_escrow_file if fmt == "riskrouter-escrow-file|1" else verify_parametric_file
+        for ok, line in check(doc, published):
+            report(ok, line)
+    elif fmt == "riskrouter-succession-file|1":
+        pred, succ = _arg(argv, "--predecessor"), _arg(argv, "--successor")
+        if not pred or not succ:
+            print("a succession is checked with both logs' keys: pass --predecessor <keys> --successor <keys>", file=sys.stderr)
+            return 2
+        for ok, line in verify_succession(doc, load_keyring(pred), load_keyring(succ)):
+            report(ok, line)
+    elif fmt == GATE_FORMAT:
+        for ok, line in verify_gate(doc, published):
+            report(ok, line)
+    elif fmt == PQ_HEAD_FORMAT:
+        pq_path = _arg(argv, "--pq-key")
+        if not pq_path:
+            print("a post-quantum cosignature is checked against the published key: pass --pq-key anchors/pq/log.json", file=sys.stderr)
+            return 2
+        b, c = _arg(argv, "--bundle"), _arg(argv, "--consistency")
+        for ok, line in verify_pq_head(doc, _load(pq_path), published, _load(b) if b else None, _load(c) if c else None):
+            report(ok, line)
+    elif fmt == "riskrouter-zk-predicate|1":
+        ok, why = verify_zk_predicate(doc)
+        report(ok, "zk-predicate: " + why)
+    elif fmt == "riskrouter-tool-call|1":
+        chain_path = _arg(argv, "--delegations")
+        if not chain_path:
+            print("a tool call is checked against its delegations: pass --delegations delegations.json [--root AGENT_ID]", file=sys.stderr)
+            return 2
+        root = _arg(argv, "--root")
+        ok, chain, why = verify_delegation_chain(doc, _load(chain_path), [root] if root else None)
+        report(ok, "delegation: " + why)
+    elif fmt == "riskrouter-zk-forest-proof|1":
+        model_path = _arg(argv, "--model")
+        if not model_path:
+            print("a zero-knowledge proof is checked against the model's commitment: pass --model commitment.json", file=sys.stderr)
+            return 2
+        ok, why = verify_zk_forest(_load(model_path), doc)
+        report(ok, "zk-forest: " + why)
     elif fmt == "riskrouter-evidence-consistency|v2":
         saved = _arg(argv, "--saved-head")
         if not saved:
