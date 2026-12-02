@@ -33,7 +33,9 @@ FILE may be any of:
     a completeness bundle           riskrouter-completeness-bundle|1     (every record of a chain: none left out)
     a spot-check bundle             riskrouter-spot-check-bundle|1       (the records a Bitcoin block hash selected)
     a co-sealed record              riskrouter-coseal|1                  (the same record, signed by two parties)
-    an RFC 3161 head timestamp      riskrouter-head-timestamp|1          (--key checks our signature on the head too)
+    an RFC 3161 head timestamp      riskrouter-head-timestamp|1          (--key checks our signature on the head too;
+                                                                          --trusted-lists DIR checks a qualified claim)
+    a snapshot of the EU trusted lists  a directory with SOURCES.txt     (every file, signature and pointer)
     a head anchored in Bitcoin      evidence-head-N.payload.CALENDAR.ots (binary; its payload file beside it)
     a list of v1 ledger rows
     a C2SP checkpoint (signed note)  c2sp.org/tlog-checkpoint           (needs --vkey; --witness-vkey, repeatable)
@@ -1349,6 +1351,552 @@ def verify_gate(doc, published=None):
     return lines
 
 
+OVERSIGHT_FORMAT = "riskrouter-oversight|1"
+_OVERSIGHT_ACTIONS = ("confirmed", "overridden", "reversed", "not-used", "stopped")
+
+
+def _b64u_dec(s):
+    s = str(s or "")
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def _b64u_enc(b):
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def _parse_iso(t):
+    """An RFC 3339 UTC time as the log writes it (Z, optional fraction)."""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|\+00:00)$", str(t or ""))
+    if not m:
+        raise ValueError("not an RFC 3339 UTC time: %r" % t)
+    return datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc) + timedelta(microseconds=int(float(m.group(2) or 0) * 1e6))
+
+
+def oversight_challenge(decision_digest, overseer_ref, action):
+    """The 32 bytes the passkey signs (docs/signed-oversight.md, frozen)."""
+    return hashlib.sha256(("riskrouter-oversight|1|%s|%s|%s" % (decision_digest, overseer_ref, action)).encode("utf-8")).digest()
+
+
+def verify_oversight(doc, published=None, min_seconds=0):
+    """Human oversight bound to a passkey: [(ok, line), ...]; ok None is a note."""
+    lines = []
+    parts = [("enrolment", doc.get("enrolment") or {}), ("decision", doc.get("decision") or {}), ("oversight", doc.get("oversight") or {})]
+    for name, b in parts:
+        lines += [(ok, "%s: %s" % (name, line)) for ok, line in verify_record_bundle(b, published)]
+    if any(ok is False for ok, _ in lines):
+        return lines
+    en, ov = parts[0][1].get("record") or {}, parts[2][1].get("record") or {}
+    ee, de, oe = [((b.get("proof") or {}).get("entry") or {}) for _, b in parts]
+
+    def fail(m):
+        return lines + [(False, "oversight: " + m)]
+    if en.get("kind") != "ai.overseer-key" or ov.get("kind") != "ai.signed-oversight":
+        return fail("the records are not an ai.overseer-key and an ai.signed-oversight")
+    if ov.get("decision_digest") != de.get("record_digest"):
+        return fail("the oversight names another decision")
+    if ov.get("overseer_ref") != en.get("overseer_ref") or ov.get("credential_ref") != en.get("credential_ref"):
+        return fail("signed with a passkey enrolled for someone else")
+    if not (ee.get("distributor_id") == de.get("distributor_id") == oe.get("distributor_id")):
+        return fail("the records were sealed under different keys")
+    if not (ee.get("leaf_index", 1 << 62) < oe.get("leaf_index", -1) and de.get("leaf_index", 1 << 62) < oe.get("leaf_index", -1)):
+        return fail("the enrolment or the decision was sealed after the oversight")
+    pk = doc.get("public_key") or {}
+    if pk.get("kty") != "EC" or pk.get("crv") != "P-256":
+        return fail("the key is not a P-256 JWK")
+    tp = _b64u_enc(hashlib.sha256(('{"crv":"P-256","kty":"EC","x":"%s","y":"%s"}' % (pk.get("x"), pk.get("y"))).encode("utf-8")).digest())
+    if tp != en.get("key_thumbprint"):
+        return fail("the public key in the file is not the one enrolled")
+    a = doc.get("assertion") or {}
+    if hashlib.sha256(_b64u_dec(a.get("credential_id"))).hexdigest() != en.get("credential_ref"):
+        return fail("the assertion names another credential")
+    adig = hashlib.sha256(("riskrouter-oversight-assertion|1|%s|%s|%s" % (a.get("authenticator_data"), a.get("client_data_json"), a.get("signature"))).encode("utf-8")).hexdigest()
+    if adig != ov.get("assertion_digest"):
+        return fail("the assertion is not the one sealed")
+    if ov.get("action") not in _OVERSIGHT_ACTIONS:
+        return fail("the action is not one the pack names")
+    try:
+        cd = json.loads(_b64u_dec(a.get("client_data_json")).decode("utf-8"))
+    except ValueError:
+        return fail("clientDataJSON is not JSON")
+    want = _b64u_enc(oversight_challenge(ov["decision_digest"], ov["overseer_ref"], ov["action"]))
+    if cd.get("type") != "webauthn.get":
+        return fail("clientDataJSON is not a webauthn.get")
+    if cd.get("challenge") != want:
+        return fail("the passkey signed another challenge: another decision, person or action")
+    if cd.get("origin") != ov.get("origin") or cd.get("crossOrigin") is True:
+        return fail("signed on another origin than %s" % ov.get("origin"))
+    ad = _b64u_dec(a.get("authenticator_data"))
+    if len(ad) < 37 or ad[:32] != hashlib.sha256(str(ov.get("rp_id")).encode("utf-8")).digest():
+        return fail("the authenticator data is for another relying party")
+    if not ad[32] & 0x01 or not ad[32] & 0x04:
+        return fail("the user was not present and verified (UP and UV flags)")
+    sig = _b64u_dec(a.get("signature"))
+    try:
+        r, s_ = _kids(sig, _tlv(sig))
+        raw = int.from_bytes(_val(sig, r), "big").to_bytes(32, "big") + int.from_bytes(_val(sig, s_), "big").to_bytes(32, "big")
+    except (ValueError, IndexError, OverflowError):
+        return fail("the signature is not a DER ECDSA signature")
+    if not ecdsa_p256_verify(pk, ad + hashlib.sha256(_b64u_dec(a.get("client_data_json"))).digest(), base64.b64encode(raw).decode()):
+        return fail("the assertion's signature does not verify with the enrolled key")
+    secs = int(round((_parse_iso(oe.get("created_at")) - _parse_iso(de.get("created_at"))).total_seconds()))
+    if secs < min_seconds:
+        return fail("%d s between the decision's seal and the oversight's, less than %d" % (secs, min_seconds))
+    lines.append((True, "oversight: %s %s the decision with the enrolled passkey, user verified, %d s after the decision was sealed"
+                   % (ov["overseer_ref"], ov["action"], secs)))
+    lines.append((None, "not shown: that the person read or understood the output, that the authenticator is genuine, or that nobody else held it"))
+    return lines
+
+
+TENANT_EXIT_FORMAT = "riskrouter-tenant-exit|1"
+_CONT_FIELDS = ("from_chain_tag", "from_length", "from_last_record_digest", "from_tree_size", "from_root_hash", "from_statement_digest")
+
+
+def verify_tenant_exit(doc, published=None, continuation_keys=None):
+    """A tenant's whole history taken to a new provider (docs/tenant-exit.md): [(ok, line), ...]; ok None is a note."""
+    pages = doc.get("chain") if isinstance(doc.get("chain"), list) else [doc.get("chain")]
+    receipts = doc.get("receipts") or []
+    comp = check_completeness({"chain": pages, "records": [{"record": r.get("record"), "salt_hex": r.get("salt_hex")} for r in receipts]}, published)
+    lines = [(ok, "history: " + line) for ok, line in comp]
+    if any(ok is False for ok, _ in comp):
+        return lines
+    last = next((p for p in pages if p.get("to") == p.get("length")), pages[-1])
+    links = {l["chain_seq"]: l for p in pages for l in (p.get("links") or [])}
+    if len(receipts) != last["length"]:
+        return lines + [(False, "isolation: %d receipts for a chain of %d" % (len(receipts), last["length"]))]
+    seen = set()
+    for r in receipts:
+        rec, e = r.get("record") or {}, (r.get("proof") or {}).get("entry") or {}
+        link = links.get(rec.get("chain_seq"))
+        if rec.get("chain_tag") != last["chain_tag"] or link is None or link["chain_seq"] in seen:
+            return lines + [(False, "isolation: a receipt is not of this tenant's chain, or appears twice")]
+        seen.add(link["chain_seq"])
+        if e.get("record_digest") != link["record_digest"] or e.get("leaf_index") != link["leaf_index"]:
+            return lines + [(False, "the receipt for position %d proves another entry than the chain lists" % link["chain_seq"])]
+        bad = [line for ok, line in verify_record_bundle(r, published) if ok is False]
+        if bad:
+            return lines + [(False, "receipt for position %d: %s" % (link["chain_seq"], bad[0]))]
+    lines.append((True, "isolation: one receipt per position of this tenant's chain, nothing else; each verifies on its own"))
+    c = doc.get("continuation")
+    if c:
+        if continuation_keys is None:
+            lines.append((None, "continuation: no key given for the new log (--continuation-key)"))
+        else:
+            bad = [line for ok, line in verify_record_bundle(c, continuation_keys) if ok is False]
+            if bad:
+                return lines + [(False, "continuation: " + bad[0])]
+            final_links = last.get("links") or []
+            want = {"from_chain_tag": last["chain_tag"], "from_length": last["length"],
+                    "from_last_record_digest": final_links[-1]["record_digest"] if final_links else None,
+                    "from_tree_size": int(last["head"]["tree_size"]), "from_root_hash": last["head"]["root_hash"],
+                    "from_statement_digest": hashlib.sha256(chain_payload(last).encode("utf-8")).hexdigest()}
+            rec = c.get("record") or {}
+            if rec.get("kind") != "tenant.continuation" or any(rec.get(k) != want[k] for k in _CONT_FIELDS):
+                return lines + [(False, "continuation: it does not continue this history")]
+            if not str((c.get("proof") or {}).get("entry", {}).get("created_at")) > str(final_links[-1]["created_at"] if final_links else ""):
+                return lines + [(False, "continuation: sealed before the last record of the old history")]
+            lines.append((True, "continuation: the new log sealed that this history continues there after position %d" % last["length"]))
+    lines.append((None, "not shown: that the vendor sealed every record it should have"))
+    return lines
+
+
+QUERY_DOSSIER_FORMAT = "riskrouter-query-dossier|1"
+_QUERY_OPS = ("eq", "ne", "lt", "le", "gt", "ge", "between", "in", "exists")
+
+
+def _q_scalar(v):
+    return isinstance(v, (str, bool)) or v is None or (isinstance(v, int) and abs(v) <= 2 ** 53 - 1)
+
+
+def query_digest(q):
+    """SHA-256 of the query's canonical form under the record profile (docs/query-dossier.md, frozen)."""
+    return hashlib.sha256(canonical_record({"require": q["require"], "where": q["where"]}).encode("utf-8")).hexdigest()
+
+
+def _q_same(a, b):
+    return canonical_record({"v": a}) == canonical_record({"v": b})
+
+
+def _q_cmp(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return None
+    if isinstance(a, str) and isinstance(b, str):
+        ua, ub = a.encode("utf-16-be"), b.encode("utf-16-be")  # code-unit order, as JavaScript compares strings
+        return (ua > ub) - (ua < ub)
+    if isinstance(a, int) and isinstance(b, int):
+        return (a > b) - (a < b)
+    return None
+
+
+def _q_holds(c, shown):
+    f, op, v = c["field"], c["op"], c["value"]
+    if op == "exists":
+        return (f in shown) == v
+    if f not in shown:
+        return False
+    x = shown[f]
+    if op == "eq":
+        return _q_same(x, v)
+    if op == "ne":
+        return not _q_same(x, v)
+    if op == "in":
+        return any(_q_same(x, y) for y in v)
+    if op == "between":
+        lo, hi = _q_cmp(x, v[0]), _q_cmp(x, v[1])
+        return lo is not None and hi is not None and lo >= 0 and hi <= 0
+    r = _q_cmp(x, v)
+    return r is not None and {"lt": r < 0, "le": r <= 0, "gt": r > 0, "ge": r >= 0}[op]
+
+
+def verify_query_dossier(doc, published=None):
+    """A supervisor's question answered over a whole chain (docs/query-dossier.md): [(ok, line), ...]; ok None is a note."""
+    q = doc.get("query") or {}
+    try:
+        conds = list(q.get("where", [])) + list(q.get("require", []))
+        for c in conds:
+            if not re.match(r"^[a-z][a-z0-9_]{0,63}$", str(c.get("field"))) or c.get("op") not in _QUERY_OPS:
+                raise ValueError("a condition is not { field, op, value }")
+            v = c.get("value")
+            if c["op"] in ("between", "in"):
+                if not isinstance(v, list) or not v or not all(_q_scalar(x) for x in v) or (c["op"] == "between" and len(v) != 2):
+                    raise ValueError("%s %s needs a list" % (c["field"], c["op"]))
+            elif c["op"] == "exists":
+                if not isinstance(v, bool):
+                    raise ValueError("exists needs true or false")
+            elif not _q_scalar(v):
+                raise ValueError("a value is a string, a whole number, true, false or null")
+        q = {"where": [{"field": c["field"], "op": c["op"], "value": c["value"]} for c in q.get("where", [])],
+             "require": [{"field": c["field"], "op": c["op"], "value": c["value"]} for c in q.get("require", [])]}
+    except (ValueError, AttributeError, TypeError) as e:
+        return [(False, "query: %s" % e)]
+    if doc.get("query_digest") != query_digest(q):
+        return [(False, "query: query_digest is not this query's")]
+    names = sorted({c["field"] for c in q["where"] + q["require"]})
+    pages = doc.get("chain") if isinstance(doc.get("chain"), list) else [doc.get("chain")]
+    links, length, tag, lines = {}, None, None, []
+    for p in pages:
+        r_lines, r_links = verify_chain_statement(p, published)
+        bad = [l for l in r_lines if l[0] is False]
+        if bad or r_links is None:
+            return bad or [(False, "chain: the statement cannot be read")]
+        if tag is not None and (p.get("chain_tag") != tag or p.get("length") != length):
+            return [(False, "chain: the pages are not one statement")]
+        tag, length = p.get("chain_tag"), p.get("length")
+        for l in p.get("links") or []:
+            links[l["chain_seq"]] = l
+    if any(s not in links for s in range(1, length + 1)):
+        return [(False, "chain: a position is not in the statements supplied")]
+    positions = doc.get("positions") or []
+    if len(positions) != length:
+        return [(False, "%d disclosures for a chain of %d: every position must be shown" % (len(positions), length))]
+    shown = []
+    for i, b in enumerate(positions):
+        seq, link, e = i + 1, links[i + 1], (b.get("proof") or {}).get("entry") or {}
+        if e.get("record_digest") != link["record_digest"] or e.get("leaf_index") != link["leaf_index"]:
+            return [(False, "position %d: the disclosure is of another record than the chain lists" % seq)]
+        bad = [line for ok, line in verify_disclosure(b, published) if ok is False]
+        if bad:
+            return [(False, "position %d: %s" % (seq, bad[0]))]
+        sealed = list(((b.get("record") or {}).get("fields") or {}).keys())
+        disclosed = list((b.get("disclosed") or {}).keys())
+        if any(n not in names for n in disclosed):
+            return [(False, "position %d: shows a field the query does not name" % seq)]
+        if any(n in sealed and n not in disclosed for n in names):
+            return [(False, "position %d: keeps sealed a field the query needs" % seq)]
+        shown.append((seq, {n: b["disclosed"][n]["value"] for n in disclosed}))
+    lines.append((True, "every position of the chain shown, each the record sealed there, each showing only %s" % ", ".join(names)))
+    matching = [(s, f) for s, f in shown if all(_q_holds(c, f) for c in q["where"])]
+    failing = [s for s, f in matching if not all(_q_holds(c, f) for c in q["require"])]
+    a = doc.get("answer") or {}
+    got = {"population": length, "matching": len(matching), "meeting_requirement": len(matching) - len(failing), "failing_positions": failing}
+    if any(a.get(k) != got[k] for k in got):
+        return lines + [(False, "answer: the dossier says %s matching, the records give %d" % (a.get("matching"), len(matching)))]
+    lines.append((True, "answer: %d of %d match; %d meet the requirement%s" % (len(matching), length, got["meeting_requirement"],
+                  "" if not failing else "; positions %s do not" % ", ".join(str(x) for x in failing))))
+    lines.append((None, "not shown: that the sealed values were true, or that every relevant record was put in the chain"))
+    return lines
+
+
+GUARDRAIL_FORMAT = "riskrouter-guardrail-check|1"
+
+
+def guardrail_score(a, b):
+    """Cosine similarity in basis points, exact: trunc(10000 * dot / isqrt(|a|^2 |b|^2)) (docs/guardrails.md)."""
+    import math
+    dot = sum(x * y for x, y in zip(a, b))
+    den = math.isqrt(sum(x * x for x in a) * sum(y * y for y in b))
+    if den == 0:
+        raise ValueError("a zero vector has no direction")
+    q = abs(10000 * dot) // den
+    return q if dot >= 0 else -q
+
+
+def verify_guardrail_check(doc, published=None):
+    """What a semantic guardrail computed, against what it sealed: [(ok, line), ...]; ok None is a note."""
+    lines = list(verify_record_bundle(doc.get("bundle") or {}, published))
+    if any(ok is False for ok, _ in lines):
+        return lines
+    r = (doc.get("bundle") or {}).get("record") or {}
+    o, refs = doc.get("opening") or {}, doc.get("references") or []
+
+    def ints(v):
+        return isinstance(v, list) and v and all(isinstance(x, int) and not isinstance(x, bool) for x in v)
+    if r.get("kind") != "ai.guardrail-check":
+        return lines + [(False, "guardrail: not an ai.guardrail-check record")]
+    if not ints(o.get("embedding")) or not re.match(r"^[0-9a-f]{32,128}$", str(o.get("salt_hex"))):
+        return lines + [(False, "guardrail: the opening is not an embedding of whole numbers and a salt")]
+    e = o["embedding"]
+    if hashlib.sha256(("riskrouter-embedding|1|%s|%s" % (o["salt_hex"], ",".join(str(x) for x in e))).encode()).hexdigest() != r.get("embedding_digest") or len(e) != r.get("dimensions"):
+        return lines + [(False, "guardrail: the embedding is not the one sealed")]
+    if not refs or any(not isinstance(x.get("ref"), str) or not ints(x.get("vector")) or len(x["vector"]) != len(e) for x in refs):
+        return lines + [(False, "guardrail: the references are not of the embedding's length")]
+    ref_text = "riskrouter-reference-set|1\n" + "".join("%s|%s\n" % (x["ref"], ",".join(str(v) for v in x["vector"])) for x in refs)
+    if hashlib.sha256(ref_text.encode()).hexdigest() != r.get("reference_set_digest") or len(refs) != r.get("references"):
+        return lines + [(False, "guardrail: the references are not the set sealed")]
+    best = None
+    for x in refs:
+        s = guardrail_score(e, x["vector"])
+        if best is None or s > best[0]:
+            best = (s, x["ref"])
+    if best[0] != r.get("score_bp") or best[1] != r.get("nearest_ref"):
+        return lines + [(False, "guardrail: recomputed, the score is %d; the record sealed %s" % (best[0], r.get("score_bp")))]
+    d = r.get("direction")
+    within = best[0] >= r.get("threshold_bp") if d == "at-least" else best[0] <= r.get("threshold_bp") if d == "at-most" else None
+    if within is None or ("within" if within else "outside") != r.get("result"):
+        return lines + [(False, "guardrail: the result does not follow from the score and the threshold")]
+    lines.append((True, "guardrail %s: score %d bp against %s (%s %d): %s, recomputed exactly and as sealed" % (r.get("policy_ref"), best[0], best[1], d, r["threshold_bp"], r["result"])))
+    lines.append((None, "not shown: that the embedding captures the output's meaning, or that an output within bounds was harmless"))
+    return lines
+
+
+MASS_LINEAGE_FORMAT = "riskrouter-mass-lineage|1"
+BALANCE_FORMAT = "riskrouter-zk-mass-balance|1"
+SHARE_FORMAT = "riskrouter-zk-share|1"
+
+
+def _sum_points(hexes):
+    acc = None
+    for h in hexes:
+        acc = _add(acc, _zk_decode(h))
+    return acc
+
+
+def verify_zk_balance(p):
+    """(True, why) when the committed inputs equal outputs plus losses (docs/mass-balance.md)."""
+    try:
+        if p.get("format") != BALANCE_FORMAT:
+            return False, "not a balance proof"
+        ins, outs, losses = p.get("inputs"), p.get("outputs"), p.get("losses")
+        if not all(isinstance(x, list) for x in (ins, outs, losses)) or not ins or not outs or not HEX64.match(p.get("z") or ""):
+            return False, "the balance proof is malformed"
+        d = _add(_add(_sum_points(ins), _neg(_sum_points(outs))), _neg(_sum_points(losses)))
+        text = "%s|%s|%s|%s|%s|%s|%s" % (BALANCE_FORMAT, p["quantity"], p["context"], ",".join(ins), ",".join(outs), ",".join(losses), p["t"])
+        e = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:16], "big")
+        H = zk_h_point()[1]
+        ok = _mul(int(p["z"], 16), H) == _add(_zk_decode(p["t"]), _mul(e, d))
+        return (True, "%s balances" % p["quantity"]) if ok else (False, "%s: the committed quantities do not balance" % p["quantity"])
+    except (ValueError, KeyError, TypeError, AttributeError) as err:
+        return False, str(err)
+
+
+def verify_zk_share(p):
+    """(True, why) when 10000*part - min_bp*whole >= 0 for the committed values."""
+    try:
+        if p.get("format") != SHARE_FORMAT:
+            return False, "not a share proof"
+        mb, bits = p.get("min_bp"), p.get("bits")
+        if not isinstance(mb, int) or not 0 <= mb <= 10000 or not isinstance(bits, int) or not 1 <= bits <= 52:
+            return False, "min_bp or bits is out of range"
+        bl = p.get("bits_proof")
+        if not isinstance(bl, list) or len(bl) != bits:
+            return False, "the range proof has the wrong number of bits"
+        H = zk_h_point()[1]
+        cd = _add(_mul(10000, _zk_decode(p["part"])), _neg(_mul(mb, _zk_decode(p["whole"]))))
+        acc, pts, checks = None, [], []
+        for j, o in enumerate(bl):
+            b = _zk_decode(o["b"])
+            acc = _add(acc, _mul(1 << j, b))
+            pts += [o["b"], o["a0"], o["a1"]]
+            checks.append((b, _zk_decode(o["a0"]), _zk_decode(o["a1"]), int(o["c0"], 16), int(o["z0"], 16), int(o["z1"], 16)))
+        if acc != cd:
+            return False, "the bits do not add up to the committed difference"
+        text = "%s|%s|%s|%d|%d|%s|%s" % (SHARE_FORMAT, p["part"], p["whole"], mb, bits, p["context"], ",".join(pts))
+        e = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:16], "big")
+        for b, a0, a1, c0, z0, z1 in checks:
+            c1 = (e - c0) % _C128
+            if _mul(z0, H) != _add(a0, _mul(c0, b)) or _mul(z1, H) != _add(a1, _mul(c1, _add(b, _neg(G)))):
+                return False, "the proof does not hold"
+        return True, "the part is at least %.2f%% of the whole" % (mb / 100)
+    except (ValueError, KeyError, TypeError, AttributeError) as err:
+        return False, str(err)
+
+
+def verify_mass_lineage(doc, published=None):
+    """Mass balance across a supply chain (docs/mass-balance.md): [(ok, line), ...]; ok None is a note."""
+    steps = doc.get("steps") or []
+    if not steps:
+        return [(False, "lineage: no step")]
+    outputs, parties, lines = {}, set(), []
+    for n, st in enumerate(steps, 1):
+        bad = [line for ok, line in verify_record_bundle(st.get("bundle") or {}, published) if ok is False]
+        if bad:
+            return [(False, "step %d: %s" % (n, bad[0]))]
+        r = st["bundle"]["record"]
+        qs = r.get("quantities") or []
+        if r.get("kind") != "supply.step" or not qs:
+            return [(False, "step %d is not a supply.step record" % n)]
+        ctx = hashlib.sha256(("riskrouter-mass-step|1|%s|%s" % (r.get("party_ref"), r.get("step_ref"))).encode("utf-8")).hexdigest()
+        parties.add(r.get("party_ref"))
+        need = []
+        for i in r.get("inputs") or []:
+            if i.get("origin"):
+                need += [i["commitments"][q] for q in qs]
+                continue
+            src = outputs.get(i.get("batch_ref"))
+            if src is None or src["used"] or any(src["c"].get(q) != i["commitments"].get(q) for q in qs):
+                return [(False, "step %d: %s is not an earlier output, is used twice, or is declared with other quantities" % (n, i.get("batch_ref")))]
+            src["used"] = True
+        for o in (r.get("outputs") or []) + (r.get("losses") or []):
+            need += [o["commitments"][q] for q in qs]
+        ranges = {p.get("commitment"): p for p in (st.get("proofs") or {}).get("ranges") or []}
+        for c in need:
+            p = ranges.get(c)
+            if p is None or p.get("op") != "ge" or p.get("bound") != 0 or p.get("context") != ctx or not verify_zk_predicate(p)[0]:
+                return [(False, "step %d: a committed quantity has no valid proof that it is at least 0" % n)]
+        for q in qs:
+            p = ((st.get("proofs") or {}).get("balance") or {}).get(q) or {}
+            lst = lambda key: [x["commitments"][q] for x in (r.get(key) or [])]
+            if p.get("context") != ctx or p.get("quantity") != q or p.get("inputs") != lst("inputs") or p.get("outputs") != lst("outputs") or p.get("losses") != lst("losses"):
+                return [(False, "step %d: the %s balance proof is not over the quantities sealed" % (n, q))]
+            ok, why = verify_zk_balance(p)
+            if not ok:
+                return [(False, "step %d: %s" % (n, why))]
+        for o in r.get("outputs") or []:
+            if o["batch_ref"] in outputs:
+                return [(False, "%s is put out twice" % o["batch_ref"])]
+            outputs[o["batch_ref"]] = {"c": o["commitments"], "used": False}
+    lines.append((True, "%d steps by %d parties: every quantity balances, every output and loss is at least 0, every bought batch is its seller's, used once" % (len(steps), len(parties))))
+    for c in doc.get("claims") or []:
+        b = outputs.get(c.get("batch_ref"))
+        p = c.get("proof") or {}
+        if b is None or p.get("part") != b["c"].get(c.get("part")) or p.get("whole") != b["c"].get(c.get("whole")) or p.get("min_bp") != c.get("min_bp") or p.get("context") != "claim|%s" % c.get("batch_ref"):
+            return lines + [(False, "the claim on %s is not over its sealed quantities" % c.get("batch_ref"))]
+        ok, why = verify_zk_share(p)
+        if not ok:
+            return lines + [(False, "claim on %s: %s" % (c["batch_ref"], why))]
+        lines.append((True, "claim: in %s, %s is at least %.2f%% of %s" % (c["batch_ref"], c["part"], c["min_bp"] / 100, c["whole"])))
+    lines.append((None, "not shown: that the quantities were measured truly, or that every input was declared"))
+    return lines
+
+
+WEIGHT_SPOT_FORMAT = "riskrouter-weight-spot-check|1"
+_TILE = 1 << 20
+
+
+def weight_tile_leaf(name, index, data):
+    """SHA-256(0x00 || "riskrouter-weight-tile|1|name|index|" || bytes), hex (docs/weight-spot-checks.md)."""
+    return hashlib.sha256(b"\x00" + ("riskrouter-weight-tile|1|%s|%d|" % (name, index)).encode("utf-8") + data).hexdigest()
+
+
+def select_tiles(seed, tiles, sample):
+    if not HEX64.match(seed or ""):
+        raise ValueError("the seed is 64 lowercase hex characters")
+    limit = (1 << 64) - ((1 << 64) % tiles)
+    out, seen, c = [], set(), 0
+    while len(out) < min(sample, tiles):
+        x = int.from_bytes(hashlib.sha256(("riskrouter-weight-check|1|%s|%d|%d" % (seed, tiles, c)).encode("utf-8")).digest()[:8], "big")
+        c += 1
+        if x >= limit:
+            continue
+        if x % tiles not in seen:
+            seen.add(x % tiles)
+            out.append(x % tiles)
+    return out
+
+
+def verify_weight_spot_check(doc, published=None):
+    """Spot-checked weight tiles against a sealed commitment: [(ok, line), ...]; ok None is a note."""
+    lines = list(verify_record_bundle(doc.get("commitment") or {}, published))
+    if any(ok is False for ok, _ in lines):
+        return lines
+    r = doc["commitment"]["record"]
+    files = r.get("files") or []
+    if r.get("kind") != "ai.weights-commitment" or r.get("tile_size") != _TILE or sum(f["tiles"] for f in files) != r.get("tiles") \
+            or any(f["tiles"] != max(1, -(-f["size"] // _TILE)) for f in files):
+        return lines + [(False, "weights: not an ai.weights-commitment whose files add up")]
+    sh = doc.get("seed_head")
+    if sh:
+        sig = verify_head_signature(sh.get("head") or {}, sh.get("signature"), published) if published is not None else {"ok": False, "reason": "no key"}
+        if not sig.get("ok") or sh["head"].get("root_hash") != doc.get("seed") or not int(sh["head"]["tree_size"]) > doc["commitment"]["proof"]["entry"]["leaf_index"] + 1:
+            return lines + [(False, "weights: the seed head does not verify, is not the seed, or is not later than the commitment")]
+        lines.append((True, "weights: the seed is the root of a head signed after the commitment"))
+    else:
+        lines.append((None, "weights: the seed is the checker's own"))
+    want = select_tiles(doc.get("seed"), r["tiles"], doc.get("sample") or 0)
+    tiles = doc.get("tiles") or []
+    if [t.get("position") for t in tiles] != want:
+        return lines + [(False, "weights: the answer is not the tiles the seed selects")]
+    for t in tiles:
+        base, at = 0, None
+        for f in files:
+            if t["position"] < base + f["tiles"]:
+                at = (f["name"], t["position"] - base, f["size"])
+                break
+            base += f["tiles"]
+        if at is None or at[0] != t.get("name") or at[1] != t.get("index"):
+            return lines + [(False, "weights: tile %d is named as another file or place" % t["position"])]
+        data = base64.b64decode(t.get("data_b64") or "")
+        if len(data) != max(0, min(_TILE, at[2] - at[1] * _TILE)):
+            return lines + [(False, "weights: tile %d has the wrong length" % t["position"])]
+        if not verify_inclusion(t["position"], r["tiles"], weight_tile_leaf(at[0], at[1], data), t.get("path") or [], r["weights_root"]):
+            return lines + [(False, "weights: tile %d is not the committed one" % t["position"])]
+    lines.append((True, "weights: %d of %d tiles drawn by the seed are exactly the committed ones" % (len(tiles), r["tiles"])))
+    lines.append((None, "not shown: that the server computed with these weights, or that tiles not drawn match"))
+    return lines
+
+
+RESTORE_DRILL_FORMAT = "riskrouter-restore-drill|1"
+
+
+def _drill_time(t):
+    """Seconds since the epoch for an RFC 3339 UTC time ("...Z", with or without a fraction)."""
+    import datetime as _dt
+    base, _, frac = t.rstrip("Z").partition(".")
+    return _dt.datetime.strptime(base, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=_dt.timezone.utc).timestamp() + (float("0." + frac) if frac else 0)
+
+
+def verify_drill_receipt(doc, published=None):
+    """A restore drill's sealed result (docs/restore-drill-receipts.md): [(ok, line), ...]; ok None is a note."""
+    import re as _re
+    lines = list(verify_record_bundle(doc.get("bundle") or {}, published))
+    if any(ok is False for ok, _ in lines):
+        return lines
+    r = doc["bundle"]["record"]
+    hx = _re.compile(r"^[0-9a-f]{64}$")
+    checks = r.get("checks")
+    is_count = lambda n: isinstance(n, int) and not isinstance(n, bool) and n >= 0
+    if r.get("kind") != "backup.restore-drill":
+        return lines + [(False, "drill: not a backup.restore-drill record")]
+    if not isinstance(r.get("drilled_at"), str) or r.get("record_id") != "drill-" + r["drilled_at"][:10] or not _re.match(r"^\d{4}-\d{2}-\d{2}$", r["drilled_at"][:10]):
+        return lines + [(False, "drill: the record is not named for the day it ran")]
+    if not hx.match(r.get("backup_sha256") or "") or any(f in r and not hx.match(str(r[f])) for f in ("ledger_head", "evidence_root")):
+        return lines + [(False, "drill: a digest is not SHA-256 hex")]
+    if not is_count(r.get("ledger_entries")) or not is_count(r.get("evidence_leaves")):
+        return lines + [(False, "drill: the counts are not whole numbers")]
+    if not isinstance(checks, list) or not checks or any(not isinstance(c, dict) or not isinstance(c.get("name"), str) or not c["name"] or c.get("result") not in ("pass", "fail") for c in checks):
+        return lines + [(False, "drill: the checks are not a list of named passes and fails")]
+    if r.get("result") not in ("passed", "failed") or (r["result"] == "passed") != all(c["result"] == "pass" for c in checks):
+        return lines + [(False, "drill: the result does not agree with the checks")]
+    sealed = ((doc["bundle"].get("proof") or {}).get("entry") or {}).get("created_at")
+    if sealed and _drill_time(sealed) < _drill_time(r["drilled_at"]) - 60:
+        return lines + [(False, "drill: the log holds the record from before the drill says it ran")]
+    passed = sum(1 for c in checks if c["result"] == "pass")
+    lines.append((True, "drill %s: %d check(s), %d passed; %d ledger entries, %d evidence leaves; sealed %s" % (r["drilled_at"], len(checks), passed, r["ledger_entries"], r["evidence_leaves"], sealed or "in the log")))
+    lines.append((None, "drill: the backup itself (whoever holds it can check its SHA-256 against the one sealed)"))
+    if r["result"] == "failed":
+        lines.append((False, "drill: the drill itself failed: " + next(c["name"] for c in checks if c["result"] == "fail")))
+    lines.append((None, "not shown: that the backup held everything the production database held"))
+    return lines
+
 SCITT_LINK_FORMAT = "riskrouter-scitt-link|1"
 SCITT_LINK_BUNDLE_FORMAT = "riskrouter-scitt-link-bundle|1"
 _RELATIONS = ("derived-from", "depends-on", "attests", "supersedes", "responds-to")
@@ -1601,6 +2149,182 @@ def verify_succession(doc, predecessor, successor):
                 or not verify_consistency(rh["tree_size"], n, rh.get("root_hash"), fh["root_hash"], c["proof"]):
             return out + [(False, "succession: the receipt's head is not shown to be an earlier state of the final head")]
     return out + [(True, "succession: the record is in the old log's final state, which the successor sealed; nobody held the old log's keys")]
+
+
+def _b64u_decode(s):
+    s = str(s)
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def _b64u_sha(text):
+    return base64.urlsafe_b64encode(hashlib.sha256(text.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+
+
+def _es256(jwk, signing_input, sig_b64u):
+    try:
+        raw = _b64u_decode(sig_b64u)
+    except ValueError:
+        return False
+    return len(raw) == 64 and ecdsa_p256_verify({"kty": "EC", "crv": "P-256", "x": jwk.get("x"), "y": jwk.get("y")},
+                                                signing_input.encode("ascii"), base64.b64encode(raw).decode("ascii"))
+
+
+def verify_sd_jwt_presentation(presentation, issuer_keys, nonce, aud, at, max_age=300, types=("dc+sd-jwt", "vc+sd-jwt")):
+    """An SD-JWT presentation with key binding (RFC 9901), as the EUDI wallet makes them (docs/eudi.md).
+    Returns (ok, reason_or_names)."""
+    parts = str(presentation).split("~")
+    if len(parts) < 2 or not parts[-1]:
+        return False, "no key-binding JWT"
+    kb, jwt, disclosures = parts[-1], parts[0], parts[1:-1]
+    try:
+        h64, p64, s64 = jwt.split(".")
+        header, payload = json.loads(_b64u_decode(h64)), json.loads(_b64u_decode(p64))
+    except ValueError:
+        return False, "the issuer-signed part is not a JWS of JSON"
+    if header.get("alg") != "ES256" or (types and header.get("typ") not in types):
+        return False, "not an ES256 SD-JWT of an accepted type"
+    if not any(_es256(k, h64 + "." + p64, s64) for k in issuer_keys if not header.get("kid") or not k.get("kid") or k.get("kid") == header.get("kid")):
+        return False, "the issuer's signature does not verify with a key you trust"
+    if "exp" in payload and at >= payload["exp"]:
+        return False, "the credential has expired"
+    if payload.get("_sd_alg", "sha-256") != "sha-256":
+        return False, "_sd_alg is not sha-256"
+    table = {}
+    for d in disclosures:
+        try:
+            arr = json.loads(_b64u_decode(d))
+        except ValueError:
+            return False, "a disclosure is not JSON"
+        if not isinstance(arr, list) or len(arr) not in (2, 3) or not isinstance(arr[0], str):
+            return False, "a disclosure is malformed"
+        dg = _b64u_sha(d)
+        if dg in table:
+            return False, "a disclosure is given twice"
+        table[dg] = [arr, False]
+    names = []
+
+    def take(dg):
+        e = table.get(dg)
+        if e is None:
+            return None
+        if e[1]:
+            raise ValueError("a disclosure digest is referenced twice")
+        e[1] = True
+        return e[0]
+
+    def walk(node, path):
+        if isinstance(node, list):
+            out = []
+            for item in node:
+                if isinstance(item, dict) and list(item) == ["..."]:
+                    arr = take(item["..."])
+                    if arr is not None:
+                        if len(arr) != 2:
+                            raise ValueError("an array element disclosure has a name")
+                        names.append(path + "[]")
+                        out.append(walk(arr[1], path + "[]"))
+                else:
+                    out.append(walk(item, path + "[]"))
+            return out
+        if isinstance(node, dict):
+            out = {k: walk(v, (path + "." + k) if path else k) for k, v in node.items() if k not in ("_sd", "_sd_alg")}
+            for dg in node.get("_sd") or []:
+                arr = take(dg)
+                if arr is None:
+                    continue
+                if len(arr) != 3 or arr[1] in ("_sd", "..."):
+                    raise ValueError("an object property disclosure is malformed")
+                if arr[1] in out:
+                    raise ValueError("claim %s is both plain and disclosed" % arr[1])
+                name = (path + "." + arr[1]) if path else arr[1]
+                names.append(name)
+                out[arr[1]] = walk(arr[2], name)
+            return out
+        return node
+    try:
+        walk(payload, "")
+    except ValueError as e:
+        return False, str(e)
+    if any(not used for _, used in table.values()):
+        return False, "a disclosure is not referenced by the issuer-signed claims"
+    try:
+        kh64, kp64, ks64 = kb.split(".")
+        kh, kp = json.loads(_b64u_decode(kh64)), json.loads(_b64u_decode(kp64))
+    except ValueError:
+        return False, "the key-binding JWT is not a JWS of JSON"
+    holder = (payload.get("cnf") or {}).get("jwk")
+    if kh.get("typ") != "kb+jwt" or kh.get("alg") != "ES256" or not holder or not _es256(holder, kh64 + "." + kp64, ks64):
+        return False, "the key-binding JWT is not signed by the holder's key"
+    if kp.get("sd_hash") != _b64u_sha("~".join(parts[:-1]) + "~"):
+        return False, "the key-binding JWT is over another presentation"
+    if kp.get("aud") != aud or kp.get("nonce") != nonce:
+        return False, "the presentation was made for another verifier or request"
+    if not isinstance(kp.get("iat"), int) or abs(at - kp["iat"]) > max_age:
+        return False, "the key-binding JWT is not recent"
+    return True, sorted(names)
+
+
+def _telemetry_streams(data, protocol):
+    import struct
+    frames, o, wrap = [], 0, 16384 if protocol == "ccsds" else 256
+    if protocol == "ccsds":
+        while o + 6 <= len(data):
+            w0, w1, dlen = struct.unpack(">HHH", data[o:o + 6])
+            if w0 >> 13:
+                raise ValueError("no CCSDS version-1 packet at byte %d" % o)
+            if o + 7 + dlen > len(data):
+                break
+            frames.append(("apid:%d" % (w0 & 0x7FF), w1 & 0x3FFF))
+            o += 7 + dlen
+    else:
+        tlog = protocol == "mavlink-tlog"
+        while o < len(data):
+            if tlog:
+                if o + 8 > len(data):
+                    break
+                o += 8
+            stx = data[o]
+            if stx == 0xFD and o + 10 <= len(data):
+                ln, inc, seq, sysid, comp = data[o + 1], data[o + 2], data[o + 4], data[o + 5], data[o + 6]
+                total = 12 + ln + (13 if inc & 1 else 0)
+            elif stx == 0xFE and o + 6 <= len(data):
+                ln, seq, sysid, comp = data[o + 1], data[o + 2], data[o + 3], data[o + 4]
+                total = 8 + ln
+            else:
+                if tlog:
+                    raise ValueError("no MAVLink frame at byte %d" % o)
+                o += 1
+                continue
+            if o + total > len(data):
+                break
+            frames.append(("%d:%d" % (sysid, comp), seq))
+            o += total
+    streams = {}
+    for name, seq in frames:
+        st = streams.get(name)
+        if st is None:
+            streams[name] = st = {"stream": name, "frames": 0, "first_seq": seq, "last_seq": seq, "missing": 0}
+        else:
+            st["missing"] += (seq - st["last_seq"] - 1) % wrap
+        st["frames"] += 1
+        st["last_seq"] = seq
+    return len(frames), [streams[k] for k in sorted(streams)]
+
+
+def verify_telemetry_segment(record, data):
+    """A telemetry segment against its sealed record (docs/telemetry.md)."""
+    if record.get("kind") != "telemetry.segment":
+        return [(False, "telemetry: not a telemetry.segment record")]
+    if hashlib.sha256(data).hexdigest() != record.get("segment_digest"):
+        return [(False, "telemetry: the segment is not the one sealed: changed, trimmed or extended since")]
+    try:
+        n, streams = _telemetry_streams(data, record.get("protocol"))
+    except ValueError as e:
+        return [(False, "telemetry: %s" % e)]
+    if n != record.get("frames") or streams != record.get("streams"):
+        return [(False, "telemetry: the record does not describe this segment")]
+    gaps = ["%s missing %d" % (x["stream"], x["missing"]) for x in streams if x["missing"]]
+    return [(True, "telemetry: the segment is the one sealed: %d frame(s) in %d stream(s); %s" % (n, len(streams), "gaps when sealed: " + "; ".join(gaps) if gaps else "no gap when sealed"))]
 
 
 def verify_zk_predicate(proof):
@@ -2004,7 +2728,7 @@ def verify_tst_token(token, imprint, nonce=None):
             if up is None:
                 break
             chain.append(up)
-        return {"ok": True, "gen_time": gen_time, "tsa": signer.subject, "root": chain[-1].subject,
+        return {"ok": True, "gen_time": gen_time, "tsa": signer.subject, "tsa_der": signer.der, "root": chain[-1].subject,
                 "root_fingerprint256": chain[-1].fingerprint256, "root_self_signed": chain[-1].issued(chain[-1])}
     except (ValueError, IndexError, KeyError) as e:
         return {"ok": False, "reason": "the token cannot be read: %s" % e}
@@ -2013,8 +2737,9 @@ def verify_tst_token(token, imprint, nonce=None):
 _QUALIFIED_LIST = re.compile(r"^https://(eidas\.ec\.europa\.eu|esignature\.ec\.europa\.eu)/")
 
 
-def verify_head_timestamp(doc, published=None):
-    """A riskrouter-head-timestamp|1 file: [(ok, line), ...]; ok None is a note."""
+def verify_head_timestamp(doc, published=None, trusted=None):
+    """A riskrouter-head-timestamp|1 file: [(ok, line), ...]; ok None is a note. trusted: check_trusted_lists() of a
+    snapshot of the EU trusted lists, to decide whether a token the file calls qualified really is."""
     lines = []
     signed = doc.get("signed") or {}
     if "head" in signed:
@@ -2039,7 +2764,14 @@ def verify_head_timestamp(doc, published=None):
     lines.append((True, "RFC 3161 token: %s states it saw this head at %s" % (tsa.get("name") or r["tsa"], r["gen_time"])))
     lines.append((None, "chain carried in the token ends at %s%s (SHA-256 %s); compare it with the root the authority publishes"
                   % (r["root"], ", self-signed" if r["root_self_signed"] else "", r["root_fingerprint256"])))
-    if tsa.get("qualified") is True:
+    if trusted is not None:
+        q = qualified_tsa(trusted, r["tsa_der"], r["gen_time"])
+        if tsa.get("qualified") is True:
+            lines.append((q["qualified"], ("qualified eIDAS time stamp, checked against the EU trusted lists: " if q["qualified"]
+                          else "the file calls this a qualified time stamp, but the EU trusted lists do not: ") + q["reason"]))
+        else:
+            lines.append((None, "not a qualified eIDAS time stamp (%s)" % q["reason"]))
+    elif tsa.get("qualified") is True:
         if _QUALIFIED_LIST.match(str(tsa.get("trusted_list") or "")):
             lines.append((None, "listed by the operator as a qualified eIDAS time stamp; check the entry: %s" % tsa["trusted_list"]))
         else:
@@ -2047,6 +2779,347 @@ def verify_head_timestamp(doc, published=None):
     else:
         lines.append((None, "not a qualified eIDAS time stamp: evidence of time, without the presumption a qualified one carries"))
     return lines
+
+
+# ---------------------------------------------------------------------------------------------- EU trusted lists
+# Written separately from tools/trusted-lists.mjs (docs/trusted-lists.md): expat for parsing, this file's own
+# exclusive canonicalisation and its own RSA check, so the two agree only if both read the lists correctly.
+
+_TL_DS = "http://www.w3.org/2000/09/xmldsig#"
+_TL_XML_NS = "http://www.w3.org/XML/1998/namespace"
+_TL_EXC = "http://www.w3.org/2001/10/xml-exc-c14n#"
+_TL_ENV = "http://www.w3.org/2000/09/xmldsig#enveloped-signature"
+_TL_DIGESTS = {"http://www.w3.org/2001/04/xmlenc#sha256": "sha256", "http://www.w3.org/2001/04/xmldsig-more#sha384": "sha384",
+               "http://www.w3.org/2001/04/xmlenc#sha512": "sha512"}
+_TL_SIGS = {"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256": "sha256", "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384": "sha384",
+            "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512": "sha512"}
+TL_LOTL_URL = "https://ec.europa.eu/tools/lotl/eu-lotl.xml"
+TL_QTST = "http://uri.etsi.org/TrstSvc/Svctype/TSA/QTST"
+TL_GRANTED = "http://uri.etsi.org/TrstSvc/TrustedList/Svcstatus/granted"
+
+
+class _El(object):
+    __slots__ = ("name", "attrs", "kids", "up")
+
+    def __init__(self, name, attrs, up):
+        self.name, self.attrs, self.kids, self.up = name, attrs, [], up
+
+
+def _tl_parse(data):
+    import xml.parsers.expat
+    p = xml.parsers.expat.ParserCreate()
+    p.ordered_attributes = True
+    p.buffer_text = True
+    top = _El("#document", [], None)
+    stack = [top]
+
+    def doctype(*_):
+        raise ValueError("a DOCTYPE is not accepted")
+
+    def start(name, attrs):
+        el = _El(name, [(attrs[i], attrs[i + 1]) for i in range(0, len(attrs), 2)], stack[-1])
+        stack[-1].kids.append(el)
+        stack.append(el)
+
+    def end(_):
+        stack.pop()
+
+    def chars(t):
+        if len(stack) > 1:
+            k = stack[-1].kids
+            if k and isinstance(k[-1], str):
+                k[-1] += t
+            else:
+                k.append(t)
+
+    p.StartDoctypeDeclHandler = doctype
+    p.StartElementHandler, p.EndElementHandler, p.CharacterDataHandler = start, end, chars
+    p.Parse(data, True)
+    roots = [k for k in top.kids if isinstance(k, _El)]
+    if len(roots) != 1:
+        raise ValueError("not one document element")
+    return roots[0]
+
+
+def _tl_scope(el):
+    chain = []
+    while el is not None and el.name != "#document":
+        chain.insert(0, el)
+        el = el.up
+    ns = {"xml": _TL_XML_NS}
+    for e in chain:
+        for k, v in e.attrs:
+            if k == "xmlns":
+                ns[""] = v
+            elif k.startswith("xmlns:"):
+                ns[k[6:]] = v
+    return ns
+
+
+def _tl_local(n):
+    return n.split(":", 1)[-1]
+
+
+def _tl_prefix(n):
+    return n.split(":", 1)[0] if ":" in n else ""
+
+
+def _tl_exc_c14n(el, omit=None):
+    out = []
+
+    def esc_t(t):
+        return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#xD;")
+
+    def esc_a(t):
+        return (t.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
+                .replace("\t", "&#x9;").replace("\n", "&#xA;").replace("\r", "&#xD;"))
+
+    def render(e, scope, done):
+        ns = dict(scope)
+        for k, v in e.attrs:
+            if k == "xmlns":
+                ns[""] = v
+            elif k.startswith("xmlns:"):
+                ns[k[6:]] = v
+        attrs = [(k, v) for k, v in e.attrs if k != "xmlns" and not k.startswith("xmlns:")]
+        used = {_tl_prefix(e.name)} | {_tl_prefix(k) for k, _ in attrs if ":" in k}
+        now = dict(done)
+        decls = []
+        for pfx in used:
+            if pfx == "xml":
+                continue
+            uri = ns.get(pfx, "")
+            if done.get(pfx, "") != uri:
+                decls.append((pfx, uri))
+                now[pfx] = uri
+        decls.sort()
+        keyed = sorted(attrs, key=lambda kv: ((_TL_XML_NS if _tl_prefix(kv[0]) == "xml" else ns.get(_tl_prefix(kv[0]), "")) if ":" in kv[0] else "",
+                                              _tl_local(kv[0])))
+        out.append("<" + e.name)
+        for pfx, uri in decls:
+            out.append(' xmlns%s="%s"' % ((":" + pfx) if pfx else "", esc_a(uri)))
+        for k, v in keyed:
+            out.append(' %s="%s"' % (k, esc_a(v)))
+        out.append(">")
+        for k in e.kids:
+            if k is omit:
+                continue
+            if isinstance(k, str):
+                out.append(esc_t(k))
+            else:
+                render(k, ns, now)
+        out.append("</%s>" % e.name)
+
+    render(el, _tl_scope(el.up) if el.up is not None and el.up.name != "#document" else {"xml": _TL_XML_NS}, {})
+    return "".join(out).encode("utf-8")
+
+
+def _tl_all(el):
+    yield el
+    for k in el.kids:
+        if isinstance(k, _El):
+            for x in _tl_all(k):
+                yield x
+
+
+def _tl_kid(el, local):
+    return next((k for k in (el.kids if el is not None else []) if isinstance(k, _El) and _tl_local(k.name) == local), None)
+
+
+def _tl_kids(el, local):
+    return [k for k in (el.kids if el is not None else []) if isinstance(k, _El) and _tl_local(k.name) == local]
+
+
+def _tl_text(el):
+    return "".join(k if isinstance(k, str) else _tl_text(k) for k in el.kids) if el is not None else ""
+
+
+def _tl_attr(el, name):
+    return next((v for k, v in (el.attrs if el is not None else []) if k == name), None)
+
+
+def _tl_b64(t):
+    return base64.b64decode(re.sub(r"\s+", "", t))
+
+
+def verify_trusted_list_signature(data):
+    """A trusted list's enveloped XML signature: {"ok": True, "cert_der", "fingerprint256", "signing_time"} or a reason."""
+    try:
+        doc = _tl_parse(data)
+    except Exception as e:  # expat raises its own error type
+        return {"ok": False, "reason": "not XML: %s" % e}
+    sigs = [k for k in _tl_kids(doc, "Signature") if _tl_scope(k).get(_tl_prefix(k.name)) == _TL_DS]
+    if len(sigs) != 1:
+        return {"ok": False, "reason": "the list carries %d signatures at its top level, not one" % len(sigs)}
+    sig = sigs[0]
+    si = _tl_kid(sig, "SignedInfo")
+    if _tl_attr(_tl_kid(si, "CanonicalizationMethod"), "Algorithm") != _TL_EXC:
+        return {"ok": False, "reason": "the canonicalisation is not exclusive XML canonicalisation"}
+    sig_hash = _TL_SIGS.get(_tl_attr(_tl_kid(si, "SignatureMethod"), "Algorithm"))
+    if not sig_hash:
+        return {"ok": False, "reason": "the signature algorithm is not supported here (RSA only)"}
+    x509 = next((e for e in _tl_all(_tl_kid(sig, "KeyInfo")) if _tl_local(e.name) == "X509Certificate"), None) if _tl_kid(sig, "KeyInfo") else None
+    if x509 is None:
+        return {"ok": False, "reason": "the signature carries no certificate"}
+    der = _tl_b64(_tl_text(x509))
+    cert = _Cert(der)
+    ids = {}
+    for e in _tl_all(doc):
+        for k, v in e.attrs:
+            if k in ("Id", "ID", "id"):
+                ids[v] = e
+    refs = _tl_kids(si, "Reference")
+    if not any(_tl_attr(r, "URI") == "" for r in refs):
+        return {"ok": False, "reason": "the signature does not cover the whole list"}
+    for r in refs:
+        uri = _tl_attr(r, "URI")
+        ts = [_tl_attr(t, "Algorithm") for t in _tl_kids(_tl_kid(r, "Transforms"), "Transform")]
+        if any(t not in (_TL_ENV, _TL_EXC) for t in ts):
+            return {"ok": False, "reason": "a transform is not supported"}
+        if any(_tl_kid(t, "InclusiveNamespaces") is not None for t in _tl_kids(_tl_kid(r, "Transforms"), "Transform")):
+            return {"ok": False, "reason": "inclusive namespace prefixes are not supported"}
+        h = _TL_DIGESTS.get(_tl_attr(_tl_kid(r, "DigestMethod"), "Algorithm"))
+        if not h:
+            return {"ok": False, "reason": "a digest algorithm is not supported"}
+        if uri == "":
+            target = doc
+        elif uri and uri.startswith("#") and uri[1:] in ids:
+            target = ids[uri[1:]]
+        else:
+            return {"ok": False, "reason": "a reference to %s cannot be resolved" % uri}
+        got = hashlib.new(h, _tl_exc_c14n(target, sig if _TL_ENV in ts else None)).digest()
+        if got != _tl_b64(_tl_text(_tl_kid(r, "DigestValue"))):
+            return {"ok": False, "reason": "the list was changed after it was signed" if uri == "" else "the signed part %s was changed after it was signed" % uri}
+    if not cert.verify("rsa", sig_hash, _tl_exc_c14n(si), _tl_b64(_tl_text(_tl_kid(sig, "SignatureValue")))):
+        return {"ok": False, "reason": "the signature does not verify with the certificate it carries"}
+    cd = next((e for e in _tl_all(sig) if _tl_local(e.name) == "CertDigest"), None)
+    if cd is not None:
+        h = _TL_DIGESTS.get(_tl_attr(_tl_kid(cd, "DigestMethod"), "Algorithm"))
+        if not h or hashlib.new(h, der).digest() != _tl_b64(_tl_text(_tl_kid(cd, "DigestValue"))):
+            return {"ok": False, "reason": "the signed properties name another signing certificate"}
+    st = next((e for e in _tl_all(sig) if _tl_local(e.name) == "SigningTime"), None)
+    return {"ok": True, "cert_der": der, "fingerprint256": hashlib.sha256(der).hexdigest(), "signing_time": _tl_text(st).strip() if st is not None else None}
+
+
+def _tl_ids(el):
+    out = {"certs": [], "skis": []}
+    for d in (e for e in (_tl_all(el) if el is not None else []) if _tl_local(e.name) == "DigitalId"):
+        c, k = _tl_kid(d, "X509Certificate"), _tl_kid(d, "X509SKI")
+        if c is not None:
+            out["certs"].append(_tl_b64(_tl_text(c)))
+        if k is not None:
+            out["skis"].append(_tl_b64(_tl_text(k)).hex())
+    return out
+
+
+def read_trusted_list(data):
+    """Territory, sequence, next update, the LOTL's pointers and the services with their history."""
+    doc = _tl_parse(data)
+    scheme = _tl_kid(doc, "SchemeInformation")
+    pointers = []
+    for ptr in (e for e in _tl_all(scheme) if _tl_local(e.name) == "OtherTSLPointer"):
+        terr = next((e for e in _tl_all(ptr) if _tl_local(e.name) == "SchemeTerritory"), None)
+        pointers.append(dict(location=_tl_text(_tl_kid(ptr, "TSLLocation")).strip(), territory=_tl_text(terr).strip(), **_tl_ids(_tl_kid(ptr, "ServiceDigitalIdentities"))))
+    services = []
+    for svc in (e for e in _tl_all(doc) if _tl_local(e.name) == "TSPService"):
+        info = _tl_kid(svc, "ServiceInformation")
+        names = _tl_kids(_tl_kid(info, "ServiceName"), "Name")
+        name = next((_tl_text(n) for n in names if _tl_attr(n, "xml:lang") == "en"), _tl_text(names[0]) if names else "")
+        hist = [dict(type=_tl_text(_tl_kid(h, "ServiceTypeIdentifier")).strip(), status=_tl_text(_tl_kid(h, "ServiceStatus")).strip(),
+                     start=_tl_text(_tl_kid(h, "StatusStartingTime")).strip(), **_tl_ids(_tl_kid(h, "ServiceDigitalIdentity")))
+                for h in _tl_kids(_tl_kid(svc, "ServiceHistory"), "ServiceHistoryInstance")]
+        services.append(dict(name=name, type=_tl_text(_tl_kid(info, "ServiceTypeIdentifier")).strip(), status=_tl_text(_tl_kid(info, "ServiceStatus")).strip(),
+                             start=_tl_text(_tl_kid(info, "StatusStartingTime")).strip(), history=hist, **_tl_ids(_tl_kid(info, "ServiceDigitalIdentity"))))
+    nu = _tl_kid(_tl_kid(scheme, "NextUpdate"), "dateTime")
+    return {"territory": _tl_text(_tl_kid(scheme, "SchemeTerritory")).strip(), "sequence": int(_tl_text(_tl_kid(scheme, "TSLSequenceNumber")).strip()),
+            "next_update": _tl_text(nu).strip() if nu is not None else None, "pointers": pointers, "services": services}
+
+
+def check_trusted_lists(directory):
+    """A snapshot directory (SOURCES.txt and the lists): {"lines": [(ok, line)], "lists": [...]}, national lists marked trusted."""
+    lines, lists = [], []
+    with open(os.path.join(directory, "SOURCES.txt"), "r", encoding="utf-8") as fh:
+        sources = [l.split() for l in fh.read().strip().splitlines() if len(l.split()) == 2]
+    for sha, url in sources:
+        path = os.path.join(directory, re.sub(r"[^A-Za-z0-9._-]", "_", re.sub(r"^https?://", "", url)))
+        if not os.path.exists(path):
+            lines.append((False, "%s: the file is missing" % url))
+            continue
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if hashlib.sha256(data).hexdigest() != sha:
+            lines.append((False, "%s: not the file fetched (its SHA-256 differs from SOURCES.txt)" % url))
+            continue
+        v = verify_trusted_list_signature(data)
+        if not v["ok"]:
+            lines.append((False, "%s: %s" % (url, v["reason"])))
+            continue
+        lst = read_trusted_list(data)
+        lists.append({"url": url, "list": lst, "signer": v, "trusted": False})
+        lines.append((True, "%s: %s list no. %d, signature verifies" % (url, lst["territory"], lst["sequence"])))
+    lotl = next((l for l in lists if l["url"] == TL_LOTL_URL), None)
+    if lotl is None:
+        lines.append((False, "the snapshot has no verified EU List of Trusted Lists"))
+        return {"lines": lines, "lists": lists}
+    own = [p for p in lotl["list"]["pointers"] if p["location"] == TL_LOTL_URL]
+    ok = any(lotl["signer"]["cert_der"] in p["certs"] for p in own)
+    lines.append((ok, "the EU list is signed by a certificate its own pointer lists (SHA-256 %s); compare it with the Official Journal"
+                  % lotl["signer"]["fingerprint256"] if ok else "the EU list is not signed by a certificate its own pointer lists"))
+    for l in lists:
+        if l is lotl:
+            continue
+        ptr = next((p for p in lotl["list"]["pointers"] if p["location"] == l["url"]), None)
+        if ptr is None or ptr["territory"] != l["list"]["territory"] or l["signer"]["cert_der"] not in ptr["certs"]:
+            lines.append((False, "%s: not signed by a certificate the EU list gives for that territory at that address" % l["url"]))
+            continue
+        l["trusted"] = True
+        lines.append((True, "%s: signed by a certificate the EU list gives for %s" % (l["url"], ptr["territory"])))
+    return {"lines": lines, "lists": lists}
+
+
+def _tl_ski(der):
+    i = der.find(bytes.fromhex("0603551d0e"))
+    if i < 0:
+        return None
+    j = i + 5
+    if der[j] == 0x01:
+        j += 3
+    if der[j] != 0x04:
+        return None
+    k = j + 2 + ((der[j + 1] & 0x7F) if der[j + 1] & 0x80 else 0)
+    return der[k + 2:k + 2 + der[k + 1]].hex() if der[k] == 0x04 else None
+
+
+def qualified_tsa(checked, cert_der, at):
+    """Is this time-stamping unit certificate a granted TSA/QTST service at `at` on the trusted national lists?"""
+    cert = _Cert(cert_der)
+    ski = _tl_ski(bytes(cert_der))
+    trusted = [l for l in checked["lists"] if l["trusted"]]
+    if not trusted:
+        return {"qualified": False, "reason": "no national list in the snapshot checked out"}
+
+    def match(ids):
+        if bytes(cert_der) in ids["certs"] or (ski and ski in ids["skis"]):
+            return True
+        return any(cert.issued(_Cert(c)) for c in ids["certs"])
+
+    when = at[:19] + "Z"
+    for l in trusted:
+        for s in l["list"]["services"]:
+            if not (match(s) or any(match(h) for h in s["history"])):
+                continue
+            nu = l["list"]["next_update"]
+            if nu and nu[:19] + "Z" < when:
+                return {"qualified": False, "reason": "listed by %s as %s, but the list checked was due for its next update (%s) before %s: fetch the lists again" % (l["list"]["territory"], s["name"], nu, at)}
+            entries = sorted([dict(type=s["type"], status=s["status"], start=s["start"])] + s["history"], key=lambda e: e["start"], reverse=True)
+            cur = next((e for e in entries if e["start"][:19] + "Z" <= when), None)
+            where = "listed by %s as %s" % (l["list"]["territory"], s["name"])
+            if cur is None:
+                return {"qualified": False, "reason": "%s, with no status yet at %s" % (where, at)}
+            if cur["type"] != TL_QTST or cur["status"] != TL_GRANTED:
+                return {"qualified": False, "reason": "%s, %s at %s" % (where, cur["status"].rsplit("/", 1)[-1] if cur["type"] == TL_QTST else "not a qualified time-stamping service", at)}
+            return {"qualified": True, "reason": "a qualified time-stamping service at %s: %s, on the %s list, granted from %s" % (at, s["name"], l["list"]["territory"], cur["start"])}
+    return {"qualified": False, "reason": "not listed as a qualified time-stamping service on the lists checked (%s)" % ", ".join(l["list"]["territory"] for l in trusted)}
 
 
 def head_payload(head):
@@ -2669,6 +3742,11 @@ def main(argv):
     if not files:
         print(__doc__.strip(), file=sys.stderr)
         return 2
+    if os.path.isdir(files[0]) and os.path.exists(os.path.join(files[0], "SOURCES.txt")):
+        checked = check_trusted_lists(files[0])
+        for ok, line in checked["lines"]:
+            print(("OK    " if ok else "FAIL  ") + line)
+        return 0 if all(ok for ok, _ in checked["lines"]) else 1
     with open(files[0], "rb") as fh:
         first = fh.read(len(OTS_MAGIC))
     if first[:1] == b"\xd2":            # a tagged COSE_Sign1: a receipt or a Transparent Statement
@@ -2763,6 +3841,55 @@ def main(argv):
             return 2
         for ok, line in verify_succession(doc, load_keyring(pred), load_keyring(succ)):
             report(ok, line)
+    elif fmt == "riskrouter-eudi-check|1":
+        ok, why = verify_sd_jwt_presentation(doc.get("presentation"), doc.get("issuer_keys") or [], doc.get("nonce"), doc.get("aud"), int(doc.get("at") or 0))
+        report(ok, "eudi: the presentation verifies, key-bound; disclosed: %s" % ", ".join(why) if ok else "eudi: " + why)
+    elif fmt == "riskrouter-telemetry-check|1":
+        for ok, line in verify_telemetry_segment(doc.get("record") or {}, base64.b64decode(doc.get("segment_b64", ""))):
+            report(ok, line)
+    elif fmt == RESTORE_DRILL_FORMAT:
+        for ok, line in verify_drill_receipt(doc, published):
+            if ok is None:
+                print("NOTE  " + line)
+            else:
+                report(ok, line)
+    elif fmt == WEIGHT_SPOT_FORMAT:
+        for ok, line in verify_weight_spot_check(doc, published):
+            if ok is None:
+                print("NOTE  " + line)
+            else:
+                report(ok, line)
+    elif fmt == MASS_LINEAGE_FORMAT:
+        for ok, line in verify_mass_lineage(doc, published):
+            if ok is None:
+                print("NOTE  " + line)
+            else:
+                report(ok, line)
+    elif fmt == GUARDRAIL_FORMAT:
+        for ok, line in verify_guardrail_check(doc, published):
+            if ok is None:
+                print("NOTE  " + line)
+            else:
+                report(ok, line)
+    elif fmt == QUERY_DOSSIER_FORMAT:
+        for ok, line in verify_query_dossier(doc, published):
+            if ok is None:
+                print("NOTE  " + line)
+            else:
+                report(ok, line)
+    elif fmt == TENANT_EXIT_FORMAT:
+        ck = _arg(argv, "--continuation-key")
+        for ok, line in verify_tenant_exit(doc, published, load_keyring(ck) if ck else None):
+            if ok is None:
+                print("NOTE  " + line)
+            else:
+                report(ok, line)
+    elif fmt == OVERSIGHT_FORMAT:
+        for ok, line in verify_oversight(doc, published, int(_arg(argv, "--min-seconds") or 0)):
+            if ok is None:
+                print("NOTE  " + line)
+            else:
+                report(ok, line)
     elif fmt == GATE_FORMAT:
         for ok, line in verify_gate(doc, published):
             report(ok, line)
@@ -2812,7 +3939,13 @@ def main(argv):
         r = verify_cosignature(doc, _load(wk), published)
         report(r["ok"], "witnessed tree_size %s, root %s" % (r["tree_size"], r["root_hash"]) if r["ok"] else r["reason"])
     elif fmt == "riskrouter-head-timestamp|1":
-        for ok, line in verify_head_timestamp(doc, published):
+        tl = _arg(argv, "--trusted-lists")
+        trusted = None
+        if tl:
+            trusted = check_trusted_lists(tl)
+            for ok, line in trusted["lines"]:
+                report(ok, line)
+        for ok, line in verify_head_timestamp(doc, published, trusted):
             if ok is None:
                 print("NOTE  " + line)
             else:

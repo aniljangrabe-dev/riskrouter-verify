@@ -282,7 +282,7 @@ export function verifyToken(tokenDer, imprint, { nonce } = {}) {
     }
     return {
       ok: true, gen_time: genTime, policy, serial, nonce: tokenNonce,
-      tsa: { subject: signer.subject.replace(/\n/g, ', '), issuer: signer.issuer.replace(/\n/g, ', '), fingerprint256: signer.fingerprint256 },
+      tsa: { subject: signer.subject.replace(/\n/g, ', '), issuer: signer.issuer.replace(/\n/g, ', '), fingerprint256: signer.fingerprint256, certificate: signer.raw.toString('base64') },
       chain: chainOf(signer, certs)
     };
   } catch (error) {
@@ -318,7 +318,12 @@ function verifyOurSignature(ring, payload, signature) {
 const QUALIFIED_LIST = /^https:\/\/(eidas\.ec\.europa\.eu|esignature\.ec\.europa\.eu)\//;
 
 /** One timestamp file, offline. Returns lines of { ok | failed | skipped | note }. */
-export function verifyTimestampFile(doc, ring = null) {
+/**
+ * Check a committed time-stamp file. `qualify(certificateDer, genTime)`, when given (from tools/trusted-lists.mjs over a
+ * checked snapshot of the EU trusted lists), decides whether a token the file calls qualified really is: without it, a
+ * qualified claim is only noted with the address of its entry.
+ */
+export function verifyTimestampFile(doc, ring = null, { qualify } = {}) {
   const lines = [];
   if (doc?.format !== TIMESTAMP_FORMAT) return [{ failed: `not a ${TIMESTAMP_FORMAT} file` }];
   const s = subjectOf(doc.signed);
@@ -343,7 +348,11 @@ export function verifyTimestampFile(doc, ring = null) {
       ? `chain carried in the token ends at the self-signed root ${root.subject} (SHA-256 ${root.fingerprint256}); compare it with the root the authority publishes, or run: openssl ts -verify -data <payload file> -in <token.tsr> -CAfile <authority root>`
       : `chain carried in the token ends at ${root.subject}, whose issuer is not in the token; check it against the authority's published chain with openssl ts -verify`
   });
-  if (doc.tsa?.qualified === true) {
+  if (qualify) {
+    const q = qualify(Buffer.from(r.tsa.certificate, 'base64'), r.gen_time);
+    if (doc.tsa?.qualified === true) lines.push(q.qualified ? { ok: `qualified eIDAS time stamp, checked against the EU trusted lists: ${q.reason}` } : { failed: `the file calls this a qualified time stamp, but the EU trusted lists do not: ${q.reason}` });
+    else lines.push({ note: `not a qualified eIDAS time stamp (${q.reason}): admissible evidence of time, without the legal presumption Article 41(2) gives a qualified one` });
+  } else if (doc.tsa?.qualified === true) {
     lines.push(QUALIFIED_LIST.test(String(doc.tsa.trusted_list || ''))
       ? { note: `listed by the operator as a qualified eIDAS time stamp; check the authority's entry: ${doc.tsa.trusted_list}` }
       : { failed: 'the file calls this a qualified time stamp but names no EU Trusted List entry' });
@@ -461,7 +470,8 @@ const show = (l) => l.ok ? `OK    ${l.ok}` : l.failed ? `FAIL  ${l.failed}` : l.
 
 async function main() {
   const [mode, ...argv] = process.argv.slice(2);
-  const apiOpt = opt(argv, '--api'); const keyOpt = opt(apiOpt.rest, '--key');
+  const tlOpt = opt(argv, '--trusted-lists');
+  const apiOpt = opt(tlOpt.rest, '--api'); const keyOpt = opt(apiOpt.rest, '--key');
   const dry = keyOpt.rest.includes('--dry-run');
   const files = keyOpt.rest.filter((a) => a !== '--dry-run');
   try {
@@ -477,16 +487,23 @@ async function main() {
       // A warning is surfaced to the workflow; only an alarm fails it.
       for (const l of lines.filter((x) => x.warn)) console.log(`::warning::${l.warn}`);
     } else if (mode === 'verify') {
-      if (!files.length) throw new Error('usage: node tools/tsa.mjs verify <file.json>... [--key <file|dir>]');
+      if (!files.length) throw new Error('usage: node tools/tsa.mjs verify <file.json>... [--key <file|dir>] [--trusted-lists <dir|latest>]');
       const ring = keyOpt.value ? loadKeyring(keyOpt.value) : null;
       let failed = false;
+      let qualify;
+      if (tlOpt.value) {
+        const TL = await import('./trusted-lists.mjs');
+        const checked = TL.checkSnapshot(tlOpt.value === 'latest' ? undefined : tlOpt.value);
+        for (const l of checked.lines) { console.log(show(l)); failed ||= Boolean(l.failed); }
+        qualify = (cert, at) => TL.qualifiedAt(checked, cert, at);
+      }
       for (const f of files) {
         console.log(f);
-        for (const l of verifyTimestampFile(JSON.parse(fs.readFileSync(f, 'utf8')), ring)) { console.log(`  ${show(l)}`); failed ||= Boolean(l.failed); }
+        for (const l of verifyTimestampFile(JSON.parse(fs.readFileSync(f, 'utf8')), ring, { qualify })) { console.log(`  ${show(l)}`); failed ||= Boolean(l.failed); }
       }
       process.exit(failed ? 1 : 0);
     } else {
-      console.error('usage: node tools/tsa.mjs stamp [--api URL] [--key <file|dir>] [--dry-run] | verify <file.json>... [--key <file|dir>]');
+      console.error('usage: node tools/tsa.mjs stamp [--api URL] [--key <file|dir>] [--dry-run] | verify <file.json>... [--key <file|dir>] [--trusted-lists <dir|latest>]');
       process.exit(2);
     }
   } catch (error) {

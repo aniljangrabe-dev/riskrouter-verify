@@ -821,6 +821,126 @@ export async function verifyRegimeBatch(batch, keys = null) {
   return { lines, passed, total: items.length };
 }
 
+/* --------------------------------------------------------- mass balance */
+
+/*
+ * Mass balance across parties (docs/mass-balance.md), 1 December 2026. Quantities are value commitments as above,
+ * C = q*G + r*H (commitValue). Frozen:
+ *   balance proof  { "format": "riskrouter-zk-mass-balance|1", "quantity", "context", "inputs": [C], "outputs": [C],
+ *                    "losses": [C], "t", "z" }: D = sum(inputs) - sum(outputs) - sum(losses) = x*H, a Schnorr proof of x;
+ *                    e = first 16 bytes of SHA-256(UTF-8("riskrouter-zk-mass-balance|1|" || quantity || "|" || context ||
+ *                    "|" || inputs joined by "," || "|" || outputs || "|" || losses || "|" || t)); z*H = t + e*D
+ *   share proof    { "format": "riskrouter-zk-share|1", "part": C, "whole": C, "min_bp", "bits", "context", "bits_proof" }:
+ *                    d = 10000*part - min_bp*whole >= 0, C_d = 10000*C_part - min_bp*C_whole, d in [0, 2^bits) by bit
+ *                    commitments and CDS OR-proofs as for predicates; e = first 16 bytes of SHA-256(UTF-8("riskrouter-zk-share|1|"
+ *                    || part || "|" || whole || "|" || min_bp || "|" || bits || "|" || context || "|" || every B, a0, a1 joined by ","))
+ * With range proofs that every output and loss is at least 0, a balance shows the quantities in equal those out, as
+ * committed; no quantity is shown.
+ */
+export const BALANCE_FORMAT = 'riskrouter-zk-mass-balance|1';
+export const SHARE_FORMAT = 'riskrouter-zk-share|1';
+const randScalar = () => mn(BigInt('0x' + crypto.randomBytes(32).toString('hex'))) || 1n;
+
+/** The blinding of a committed value, to hand to whoever must use the commitment next (with the goods). */
+export const openingFor = (secretHex, label) => hex32(predicateBlinding(secretHex, label));
+
+function balanceChallenge(quantity, context, ins, outs, losses, t) {
+  return BigInt('0x' + sha(`${BALANCE_FORMAT}|${quantity}|${context}|${ins.join(',')}|${outs.join(',')}|${losses.join(',')}|${t}`).subarray(0, 16).toString('hex'));
+}
+const sumPoints = (list) => list.reduce((acc, h) => add(acc, decodePoint(h)), INF);
+
+/** Prove a balance. Each side is [{ commitment, blinding_hex }]; the blindings are the prover's own or handed over. */
+export function proveBalance({ quantity, context, inputs, outputs, losses = [], nonceHex = null }) {
+  if (!RECORD_KEY.test(quantity || '')) throw new Error('quantity is a field name');
+  if (typeof context !== 'string' || !context) throw new Error('context names the step');
+  const r = (list) => list.reduce((a, x) => mn(a + BigInt('0x' + x.blinding_hex)), 0n);
+  const x = mn(r(inputs) - r(outputs) - r(losses));
+  const { H: th } = fixed();
+  const k = nonceHex ? mn(BigInt('0x' + nonceHex)) : randScalar();
+  const t = encodePoint(mulFixed(k, th));
+  const c = (l) => l.map((v) => v.commitment);
+  const e = balanceChallenge(quantity, context, c(inputs), c(outputs), c(losses), t);
+  return { format: BALANCE_FORMAT, quantity, context, inputs: c(inputs), outputs: c(outputs), losses: c(losses), t, z: hex32(mn(k + e * x)) };
+}
+export function verifyBalance(proof) {
+  const fail = (m) => [{ failed: `mass balance: ${m}` }];
+  try {
+    if (proof?.format !== BALANCE_FORMAT) return fail(`not a ${BALANCE_FORMAT} proof`);
+    const { quantity, context, inputs, outputs, losses, t, z } = proof;
+    if (![inputs, outputs, losses].every(Array.isArray) || !inputs.length || !outputs.length || !/^[0-9a-f]{64}$/.test(z || '')) return fail('the proof is malformed');
+    const D = add(add(sumPoints(inputs), neg(sumPoints(outputs))), neg(sumPoints(losses)));
+    const e = balanceChallenge(quantity, context, inputs, outputs, losses, t);
+    const { H: th } = fixed();
+    return equal(mulFixed(BigInt('0x' + z), th), add(decodePoint(t), mul(e, D)))
+      ? [{ ok: `mass balance: ${quantity}: what came in equals what went out and was lost, as committed (${inputs.length} in, ${outputs.length} out, ${losses.length} lost); no quantity shown` }]
+      : fail(`${quantity}: the committed quantities do not balance`);
+  } catch (err) { return fail(err.message); }
+}
+
+function shareChallenge(part, whole, minBp, bits, context, pts) {
+  return BigInt('0x' + sha(`${SHARE_FORMAT}|${part}|${whole}|${minBp}|${bits}|${context}|${pts.join(',')}`).subarray(0, 16).toString('hex'));
+}
+/** Prove part/whole >= min_bp/10000 for two committed values you hold the openings of. */
+export function proveShare({ part, whole, minBp, bits = 48, context }) {
+  if (!Number.isSafeInteger(minBp) || minBp < 0 || minBp > 10000) throw new Error('minBp is a whole number from 0 to 10000');
+  const vp = integer(part.value, 'the part'), vw = integer(whole.value, 'the whole');
+  const d = 10000n * vp - BigInt(minBp) * vw;
+  if (d < 0n || d >= (1n << BigInt(bits))) throw new Error('the share is below the bound, or out of range: nothing to prove');
+  const rd = mn(10000n * BigInt('0x' + part.blinding_hex) - BigInt(minBp) * BigInt('0x' + whole.blinding_hex));
+  const { G: tg, H: th } = fixed();
+  const Gp = mulFixed(1n, tg);
+  const s = [];
+  let acc = 0n;
+  for (let j = 0; j < bits - 1; j++) { s.push(randScalar()); acc = mn(acc + (1n << BigInt(j)) * s[j]); }
+  s.push(mn((rd - acc) * pow(1n << BigInt(bits - 1), N - 2n, N)));
+  const out = [];
+  for (let j = 0; j < bits; j++) {
+    const bit = (d >> BigInt(j)) & 1n;
+    const Bj = add(bit ? Gp : INF, mulFixed(s[j], th));
+    const w = randScalar(), cf = randScalar() % C128, zf = randScalar();
+    const real = mulFixed(w, th);
+    const sim = add(mulFixed(zf, th), neg(mul(cf, bit ? Bj : add(Bj, neg(Gp)))));
+    out.push({ bit, s: s[j], w, cf, zf, B: encodePoint(Bj), a0: encodePoint(bit ? sim : real), a1: encodePoint(bit ? real : sim) });
+  }
+  const e = shareChallenge(part.commitment, whole.commitment, minBp, bits, context, out.flatMap((o) => [o.B, o.a0, o.a1]));
+  const bitsProof = out.map((o) => {
+    const creal = ((e - o.cf) % C128 + C128) % C128;
+    const zreal = mn(o.w + creal * o.s);
+    const [c0, z0, z1] = o.bit ? [o.cf, o.zf, zreal] : [creal, zreal, o.zf];
+    return { b: o.B, a0: o.a0, a1: o.a1, c0: c0.toString(16).padStart(32, '0'), z0: hex32(z0), z1: hex32(z1) };
+  });
+  return { format: SHARE_FORMAT, part: part.commitment, whole: whole.commitment, min_bp: minBp, bits, context, bits_proof: bitsProof };
+}
+export function verifyShare(proof) {
+  const fail = (m) => [{ failed: `share: ${m}` }];
+  try {
+    if (proof?.format !== SHARE_FORMAT) return fail(`not a ${SHARE_FORMAT} proof`);
+    const { part, whole, min_bp: minBp, bits, context } = proof;
+    if (!Number.isSafeInteger(minBp) || minBp < 0 || minBp > 10000 || !Number.isInteger(bits) || bits < 1 || bits > 52) return fail('min_bp or bits is out of range');
+    if (!Array.isArray(proof.bits_proof) || proof.bits_proof.length !== bits) return fail(`the range proof does not have ${bits} bits`);
+    const { G: tg, H: th } = fixed();
+    const Gp = mulFixed(1n, tg);
+    const Cd = add(mul(10000n, decodePoint(part)), neg(mul(BigInt(minBp), decodePoint(whole))));
+    let acc = INF;
+    const pts = [], checks = [];
+    proof.bits_proof.forEach((o, j) => {
+      const B = decodePoint(o.b);
+      acc = add(acc, mul(1n << BigInt(j), B));
+      pts.push(o.b, o.a0, o.a1);
+      if (!/^[0-9a-f]{32}$/.test(o.c0 || '') || !/^[0-9a-f]{64}$/.test(o.z0 || '') || !/^[0-9a-f]{64}$/.test(o.z1 || '')) throw new Error(`bit ${j} is malformed`);
+      checks.push({ B, a0: decodePoint(o.a0), a1: decodePoint(o.a1), c0: BigInt('0x' + o.c0), z0: BigInt('0x' + o.z0), z1: BigInt('0x' + o.z1) });
+    });
+    if (!equal(acc, Cd)) return fail('the bits do not add up to the committed difference');
+    const e = shareChallenge(part, whole, minBp, bits, context, pts);
+    for (const c of checks) {
+      const c1 = ((e - c.c0) % C128 + C128) % C128;
+      if (!equal(mulFixed(c.z0, th), add(c.a0, mul(c.c0, c.B)))) return fail('the proof does not hold');
+      if (!equal(mulFixed(c.z1, th), add(c.a1, mul(c1, add(c.B, neg(Gp)))))) return fail('the proof does not hold');
+    }
+    return [{ ok: `share: the committed part is at least ${(minBp / 100).toFixed(2)}% of the committed whole; neither is shown` }];
+  } catch (err) { return fail(err.message); }
+}
+
 /* -------------------------------------------------------------------- cli */
 
 function opt(args, name) {

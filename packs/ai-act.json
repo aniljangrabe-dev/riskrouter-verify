@@ -1270,6 +1270,364 @@
     "inference_record_id": "inf-2026-11-30-0091",
     "retrieved_at": "2026-11-30T10:04:12Z"
    }
+  },
+  {
+   "kind": "ai.overseer-key",
+   "title": "Passkey enrolled for a person who oversees the system",
+   "when": "Once per person and passkey, before any oversight they sign with it (docs/signed-oversight.md).",
+   "fields": [
+    {
+     "name": "system_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the AI system.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "overseer_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the person. Never a name.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "credential_ref",
+     "type": "digest",
+     "required": true,
+     "description": "SHA-256 of the passkey's credential id.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "key_thumbprint",
+     "type": "string",
+     "required": true,
+     "description": "RFC 7638 thumbprint of the passkey's P-256 public key.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "rp_id",
+     "type": "reference",
+     "required": true,
+     "description": "The relying party id the passkey is bound to (your domain).",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "enrolled_at",
+     "type": "timestamp",
+     "required": true,
+     "description": "When, UTC.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    }
+   ],
+   "example": {
+    "pack": "ai-act",
+    "pack_version": 1,
+    "kind": "ai.overseer-key",
+    "record_id": "ovk-analyst-07-1",
+    "system_ref": "credit-scorer",
+    "overseer_ref": "analyst-07",
+    "credential_ref": "7d1a54127b222502f5b79b5fb0803061152a44f92b37e23c6527baf665d4da9a",
+    "key_thumbprint": "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs",
+    "rp_id": "review.example.eu",
+    "enrolled_at": "2026-12-01T09:00:00Z"
+   }
+  },
+  {
+   "kind": "ai.signed-oversight",
+   "title": "Human oversight signed with a passkey",
+   "when": "When a person confirms, overrides, reverses, declines to use or stops an output, signing the sealed decision with their enrolled passkey and user verification.",
+   "fields": [
+    {
+     "name": "system_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the AI system.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "decision_digest",
+     "type": "digest",
+     "required": true,
+     "description": "The record_digest of the sealed decision the person saw.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "overseer_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the person. Never a name.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "action",
+     "type": "enum",
+     "values": [
+      "confirmed",
+      "overridden",
+      "reversed",
+      "not-used",
+      "stopped"
+     ],
+     "required": true,
+     "description": "What the person did with the output; the passkey signed it.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "credential_ref",
+     "type": "digest",
+     "required": true,
+     "description": "SHA-256 of the passkey's credential id, as enrolled.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "assertion_digest",
+     "type": "digest",
+     "required": true,
+     "description": "SHA-256 of the WebAuthn assertion (docs/signed-oversight.md). Keep the assertion with the record.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "rp_id",
+     "type": "reference",
+     "required": true,
+     "description": "The relying party id.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "origin",
+     "type": "string",
+     "required": true,
+     "description": "The web origin the person signed on.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    },
+    {
+     "name": "acted_at",
+     "type": "timestamp",
+     "required": true,
+     "description": "When, UTC.",
+     "evidences": [
+      "ai-14-4-d"
+     ]
+    }
+   ],
+   "example": {
+    "pack": "ai-act",
+    "pack_version": 1,
+    "kind": "ai.signed-oversight",
+    "record_id": "ovs-2026-001204",
+    "system_ref": "credit-scorer",
+    "decision_digest": "3f0c1e6f2a8b4d9c7e5a1b3d5f7092846a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b",
+    "overseer_ref": "analyst-07",
+    "action": "overridden",
+    "credential_ref": "7d1a54127b222502f5b79b5fb0803061152a44f92b37e23c6527baf665d4da9a",
+    "assertion_digest": "b1946ac92492d2347c6235b4d2611184d4c8e5b3a4f1e1b7a5b8c2d9e0f1a2b3",
+    "rp_id": "review.example.eu",
+    "origin": "https://review.example.eu",
+    "acted_at": "2026-12-01T09:14:02Z"
+   }
+  },
+  {
+   "kind": "ai.guardrail-check",
+   "title": "What a semantic guardrail computed",
+   "when": "Each time a guardrail compares an output's embedding with approved or forbidden reference embeddings (docs/guardrails.md).",
+   "fields": [
+    {
+     "name": "system_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the AI system.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "policy_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the guardrail policy.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "output_digest",
+     "type": "digest",
+     "required": true,
+     "description": "SHA-256 of the output checked. Keep the output with the record.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "embedding_model_digest",
+     "type": "digest",
+     "required": true,
+     "description": "Digest of the embedding model (inferenceModelDigest of its files).",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "embedding_digest",
+     "type": "digest",
+     "required": true,
+     "description": "Salted commitment to the output's quantised embedding; keep the embedding and salt.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "dimensions",
+     "type": "integer",
+     "required": true,
+     "description": "Length of the embedding.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "reference_set_digest",
+     "type": "digest",
+     "required": true,
+     "description": "Digest of the quantised reference vectors, in order.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "references",
+     "type": "integer",
+     "required": true,
+     "description": "How many references.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "nearest_ref",
+     "type": "reference",
+     "required": true,
+     "description": "The reference with the highest score.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "score_bp",
+     "type": "integer",
+     "required": true,
+     "description": "The highest cosine similarity, in basis points, computed exactly.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "threshold_bp",
+     "type": "integer",
+     "required": true,
+     "description": "The threshold, in basis points.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "direction",
+     "type": "enum",
+     "values": [
+      "at-least",
+      "at-most"
+     ],
+     "required": true,
+     "description": "at-least: must be near an approved reference; at-most: must stay away from every forbidden one.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "result",
+     "type": "enum",
+     "values": [
+      "within",
+      "outside"
+     ],
+     "required": true,
+     "description": "What the guardrail decided.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    },
+    {
+     "name": "checked_at",
+     "type": "timestamp",
+     "required": true,
+     "description": "When, UTC.",
+     "evidences": [
+      "ai-12-1",
+      "ai-12-2"
+     ]
+    }
+   ],
+   "example": {
+    "pack": "ai-act",
+    "pack_version": 1,
+    "kind": "ai.guardrail-check",
+    "record_id": "grd-2026-0012",
+    "system_ref": "support-assistant",
+    "policy_ref": "topic-scope-v3",
+    "output_digest": "9f2b5c1e7d3a4f6081b2c3d4e5f60718293a4b5c6d7e8f9011223344556677aa",
+    "embedding_model_digest": "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c",
+    "embedding_digest": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+    "dimensions": 384,
+    "reference_set_digest": "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f",
+    "references": 12,
+    "nearest_ref": "billing-questions",
+    "score_bp": 8123,
+    "threshold_bp": 7000,
+    "direction": "at-least",
+    "result": "within",
+    "checked_at": "2026-12-01T10:15:00Z"
+   }
   }
  ],
  "retention": "Articles 19(1) and 26(6) set a minimum of six months for the logs they cover, unless other law provides otherwise; this pack does not decide your period. Whether your system is high-risk, and from when these obligations apply to it, is yours to establish from the Regulation.",

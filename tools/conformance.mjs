@@ -41,13 +41,20 @@ import { leafHash, leafString, rootHash, headPayload, canonicalTimestamp, verify
 import { loadKeyring, pickKey } from './keyring.mjs';
 import { canonicalRecord, recordDigest, acceptableRecord, checkBundleRecord, BUNDLE_FORMAT,
   DISCLOSURE_BUNDLE_FORMAT, checkDisclosure, fieldSalt, fieldCommitment, sealedRecord, inferenceModelDigest, inferenceNonce } from './records.mjs';
-import { deriveH as zkDeriveH, encodePoint as zkEncode, modelDigest as zkModelDigest, verify as zkVerify, verifyTree as zkVerifyTree, verifyForest as zkVerifyForest, commitValue as zkCommitValue, verifyPredicate as zkVerifyPredicate } from './zk.mjs';
+import { deriveH as zkDeriveH, encodePoint as zkEncode, modelDigest as zkModelDigest, verify as zkVerify, verifyTree as zkVerifyTree, verifyForest as zkVerifyForest, commitValue as zkCommitValue, verifyPredicate as zkVerifyPredicate, verifyBalance as zkVerifyBalance } from './zk.mjs';
 import { verify as mldsaVerify } from './mldsa.mjs';
 import { chainPayload, linksDigest, CHAIN_FORMAT } from './merkle.mjs';
 import { verifyChainStatement, checkCompleteness, checkSpotCheck, selectSample, COMPLETENESS_FORMAT, SPOT_CHECK_FORMAT } from './chains.mjs';
 import { verifyTimestampFile, TIMESTAMP_FORMAT } from './tsa.mjs';
 import { checkpointText, keyId, verifyNote, tilePath } from './note.mjs';
 import { statementDigest, parseSign1, sigStructure } from './cose.mjs';
+import { checkTenantExit, FORMAT as TENANT_EXIT_FORMAT } from './tenant-exit.mjs';
+import { checkSpotCheck as checkWeightSpotCheck, SPOT_FORMAT as WEIGHT_SPOT_FORMAT, selectTiles } from './weights.mjs';
+import { checkLineage, LINEAGE_FORMAT, stepContext as massStepContext } from './massbalance.mjs';
+import { checkGuardrail, FORMAT as GUARDRAIL_FORMAT, score as guardrailScore } from './guardrail.mjs';
+import { checkDossier, FORMAT as QUERY_DOSSIER_FORMAT, queryDigest, parseQuery as parseQueryText } from './query.mjs';
+import { checkDrillReceipt, RECEIPT_FORMAT as RESTORE_DRILL_FORMAT } from './drill-receipt.mjs';
+import { checkOversight, FORMAT as OVERSIGHT_FORMAT, challenge as oversightChallenge, assertionDigest as oversightAssertionDigest, verifyAssertion } from './oversight.mjs';
 
 export const RESULT_FORMAT = 'riskrouter-conformance-result|1';
 export const ANSWERS_FORMAT = 'riskrouter-conformance-answers|1';
@@ -199,6 +206,30 @@ export function buildCases(v) {
   if (v.tpm_quote) add('tpm.qualifying_data', { journal_id: v.tpm_quote.journal_id, n: v.tpm_quote.n, head: v.tpm_quote.head }, v.tpm_quote.qualifying_data);
   // Links between Signed Statements (docs/scitt-links.md): the payload the linking statement carries.
   if (v.scitt_link) add('scitt.link_payload', { link: v.scitt_link.link }, v.scitt_link.payload_hex);
+  // Weight spot checks (docs/weight-spot-checks.md): the tiles a seed selects.
+  if (v.weights) add('weights.select', { seed: v.weights.seed, tiles: v.weights.tiles, sample: v.weights.sample }, v.weights.selected.join(','));
+  // Mass balance (docs/mass-balance.md): a step's context, and a balance proof that holds, and one that does not.
+  if (v.mass_balance) {
+    const m = v.mass_balance;
+    add('mass.step_context', { party_ref: m.party_ref, step_ref: m.step_ref }, m.context);
+    add('mass.balance_verify', { proof: m.proof }, true);
+    add('mass.balance_verify', { proof: { ...m.proof, losses: [] } }, false);
+  }
+  // Semantic guardrail checks (docs/guardrails.md): exact cosine scores in basis points.
+  if (v.guardrail) v.guardrail.references.forEach((r, k) => add('guardrail.score', { a: v.guardrail.embedding, b: r.vector }, String(v.guardrail.scores_bp[k])));
+  // A supervisor's question (docs/query-dossier.md): the query's digest, and its text form.
+  if (v.query) { add('query.digest', { query: v.query.query }, v.query.query_digest); add('query.digest', { text: v.query.text }, v.query.query_digest); }
+  // A tenant's continuation in a new log (docs/tenant-exit.md): the digest of the old chain's final statement page.
+  if (v.tenant_continuation) add('tenant.statement_digest', { statement: v.tenant_continuation.statement }, v.tenant_continuation.from_statement_digest);
+  // Human oversight bound to a passkey (docs/signed-oversight.md): the challenge, and a real assertion over it.
+  if (v.oversight) {
+    const o = v.oversight;
+    add('oversight.challenge', { decision_digest: o.decision_digest, overseer_ref: o.overseer_ref, action: o.action }, o.challenge_hex);
+    add('oversight.assertion_digest', { assertion: o.assertion }, o.assertion_digest);
+    add('oversight.verify', { assertion: o.assertion, public_key: o.public_key, challenge_hex: o.challenge_hex, rp_id: o.rp_id, origin: o.origin }, true);
+    add('oversight.verify', { assertion: o.assertion, public_key: o.public_key, challenge_hex: crypto.createHash('sha256').update(`riskrouter-oversight|1|${o.decision_digest}|${o.overseer_ref}|confirmed`, 'utf8').digest('hex'), rp_id: o.rp_id, origin: o.origin }, false);
+    add('oversight.verify', { assertion: o.assertion, public_key: o.public_key, challenge_hex: o.challenge_hex, rp_id: 'example.eu', origin: o.origin }, false);
+  }
   // Retrieval records (docs/verifiable-inference.md): the digest of the passages a model was handed, in order.
   if (v.retrieval) {
     add('retrieval.digest', { passages: v.retrieval.passages }, v.retrieval.retrieved_digest);
@@ -298,6 +329,15 @@ export async function referenceAnswer(c) {
     case 'zk.forest_verify': return !zkVerifyForest(i.commitment, i.proof).some((l) => l.failed);
     case 'tpm.qualifying_data': return crypto.createHash('sha256').update(`riskrouter-tpm-checkpoint|1|${i.journal_id}|${i.n}|${i.head}`, 'utf8').digest('hex');
     case 'scitt.link_payload': return crypto.createHash('sha256').update(canonicalRecord(i.link), 'utf8').digest('hex');
+    case 'weights.select': return selectTiles(i.seed, i.tiles, i.sample).join(',');
+    case 'mass.step_context': return massStepContext(i.party_ref, i.step_ref);
+    case 'mass.balance_verify': return !zkVerifyBalance(i.proof).some((l) => l.failed);
+    case 'guardrail.score': return String(guardrailScore(i.a, i.b));
+    case 'query.digest': return queryDigest(i.text ? parseQueryText(i.text) : i.query);
+    case 'tenant.statement_digest': return crypto.createHash('sha256').update(chainPayload(i.statement), 'utf8').digest('hex');
+    case 'oversight.challenge': return oversightChallenge(i.decision_digest, i.overseer_ref, i.action).toString('hex');
+    case 'oversight.assertion_digest': return oversightAssertionDigest(i.assertion);
+    case 'oversight.verify': return verifyAssertion(i.assertion, i.public_key, { challenge: Buffer.from(i.challenge_hex, 'hex'), rpId: i.rp_id, origin: i.origin }).ok;
     case 'retrieval.digest': return crypto.createHash('sha256').update(`riskrouter-retrieval|1\n${i.passages.map((p) => `${crypto.createHash('sha256').update(p, 'utf8').digest('hex')}\n`).join('')}`, 'utf8').digest('hex');
     case 'recovery.salt': return deriveSalt(i.secret_hex, i.record);
     case 'recovery.combine': try { return shamirCombine(i.shares).toString('hex'); } catch { return false; }
@@ -576,6 +616,28 @@ export async function checkArtefact(doc, ring) {
       push({ ok: `gate: action ${i.record.action_id} (${i.record.tool}) was sealed as intent at leaf ${ie.leaf_index}, ${ie.created_at}, before its outcome (${o.record.status}) at leaf ${oe.leaf_index}, ${oe.created_at}` });
       push({ skipped: 'gate: that no action was taken outside the gate, or that the tool received the arguments sealed: neither can a log show' });
     }
+  } else if (fmt === WEIGHT_SPOT_FORMAT) {
+    // Spot-checked weight tiles against a sealed commitment (docs/weight-spot-checks.md).
+    const verifyHead = async (head, sig) => { try { const k = pickKey(ring, sig.key_id); return crypto.verify('sha256', Buffer.from(headPayload(head), 'utf8'), { key: crypto.createPublicKey({ key: k.public_key, format: 'jwk' }), dsaEncoding: 'ieee-p1363' }, Buffer.from(sig.signature, 'base64')); } catch { return false; } };
+    for (const l of await checkWeightSpotCheck(doc, { ring, checkBundle: checkArtefact, verifyHead })) push(l);
+  } else if (fmt === RESTORE_DRILL_FORMAT) {
+    // A restore drill's result, sealed the day it ran (docs/restore-drill-receipts.md).
+    for (const l of await checkDrillReceipt(doc, { ring, checkBundle: checkArtefact })) push(l);
+  } else if (fmt === LINEAGE_FORMAT) {
+    // Mass balance across a supply chain, no quantity shown (docs/mass-balance.md).
+    for (const l of await checkLineage(doc, { ring, checkBundle: checkArtefact })) push(l);
+  } else if (fmt === GUARDRAIL_FORMAT) {
+    // What a semantic guardrail computed, against what it sealed (docs/guardrails.md).
+    for (const l of await checkGuardrail(doc, { ring, checkBundle: checkArtefact })) push(l);
+  } else if (fmt === QUERY_DOSSIER_FORMAT) {
+    // A supervisor's question answered over a whole chain, showing only the fields it needs (docs/query-dossier.md).
+    for (const l of await checkDossier(doc, { ring, checkBundle: checkArtefact })) push(l);
+  } else if (fmt === TENANT_EXIT_FORMAT) {
+    // A tenant's whole history taken to a new provider (docs/tenant-exit.md); the continuation, if any, against the same keys.
+    for (const l of await checkTenantExit(doc, { ring, continuationRing: ring, checkBundle: checkArtefact })) push(l);
+  } else if (fmt === OVERSIGHT_FORMAT) {
+    // Human oversight bound to a passkey (docs/signed-oversight.md).
+    for (const l of await checkOversight(doc, { checkBundle: (b) => checkArtefact(b, ring) })) push(l);
   } else if (fmt === 'riskrouter-evidence-cosignature|v2' || fmt === 'riskrouter-evidence-consistency|v2') {
     push({ skipped: `${fmt}: needs the head or witness key the holder saved; check it with riskrouter_verify.py` });
   } else {

@@ -1719,6 +1719,204 @@
     "canonical": "{\"format\":\"riskrouter-scitt-link|1\",\"relation\":\"depends-on\",\"subject_digest\":\"21a9b4b7fcb5b2f557510742ac1700dbf90056fb27e6fbae3b5c3725e77e63e6\",\"targets\":[{\"log\":\"scitt.supplier.example\",\"statement_digest\":\"0cec2c48f2a431ef4f193aba4414c0e3d6c5325fe6764ea757846e0019f7d5f2\"}]}",
     "payload_hex": "619dfe85d3496cd436ac82a1c1ab85f7ad9ad15192e00cd0713abd9b6521f3e0"
   },
+  "weights": {
+    "note": "leaf = SHA-256(0x00 || UTF-8(\"riskrouter-weight-tile|1|\" + name + \"|\" + index + \"|\") || bytes); selection as for spot checks with the prefix \"riskrouter-weight-check|1\", 0-based.",
+    "name": "model-00001.safetensors",
+    "index": 3,
+    "data_hex": "00ff10203040506070",
+    "leaf": "19bfeb1263119408b33b7d9d409aa090db2e9316c1aa540625f18f7d022f66e2",
+    "seed": "9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b",
+    "tiles": 70000,
+    "sample": 8,
+    "selected": [
+      56500,
+      29491,
+      13584,
+      15422,
+      56348,
+      3246,
+      42778,
+      53133
+    ]
+  },
+  "mass_balance": {
+    "note": "context = SHA-256(UTF-8(\"riskrouter-mass-step|1|\" + party_ref + \"|\" + step_ref)); commitments are C = v*G + r*H as for zk_predicate; the proof shows inputs - outputs - losses commits to 0.",
+    "party_ref": "refiner-3",
+    "step_ref": "refine-118",
+    "context": "4fb8f93f787c21ba8ca3a1cf65f3150e30eec9a917e77dd2f452e34813c7c510",
+    "proof": {
+      "format": "riskrouter-zk-mass-balance|1",
+      "quantity": "mass_kg",
+      "context": "4fb8f93f787c21ba8ca3a1cf65f3150e30eec9a917e77dd2f452e34813c7c510",
+      "inputs": [
+        "028d7427410c0ead94d2f186a544b696b3d9538dc928acdfa844a3e58c54dee4e9",
+        "03c9daf9c188790e9873ea279911a5e326ab9d2e7c9e546b1c4c9fd6581b262b13"
+      ],
+      "outputs": [
+        "0335e1812a41214cc489067e42776d222b6a0d54092b36d3425edfaa5d7984df45"
+      ],
+      "losses": [
+        "028c459914e4eeacea3dc51533c1671e83d04419ae76cf525f5233359f3c1f587e"
+      ],
+      "t": "0266d34aeab4b9003d8751d1de402fbfd6695f80583540d122e001fdac4526c798",
+      "z": "fa39dffe9202b6ceb9406db91976e099e8cbfc635b5c9292fe154fdd55973f8b"
+    }
+  },
+  "guardrail": {
+    "note": "embedding_digest = SHA-256(UTF-8(\"riskrouter-embedding|1|\" + salt_hex + \"|\" + components joined by \",\")); reference_set_digest = SHA-256(UTF-8(\"riskrouter-reference-set|1\\n\" + ref + \"|\" + components + \"\\n\" for each, in order)); score_bp = trunc(10000 * dot / isqrt(|a|^2 * |b|^2)).",
+    "embedding": [
+      3120,
+      -4471,
+      2255,
+      0,
+      9001,
+      -1,
+      615,
+      -7342
+    ],
+    "salt_hex": "6a1f0c2e9b3d4f5a7c8e0b1d2f3a4c5e",
+    "references": [
+      {
+        "ref": "approved-a",
+        "vector": [
+          3000,
+          -4500,
+          2000,
+          100,
+          9000,
+          0,
+          600,
+          -7000
+        ]
+      },
+      {
+        "ref": "approved-b",
+        "vector": [
+          -3120,
+          4471,
+          -2255,
+          0,
+          -9001,
+          1,
+          -615,
+          7342
+        ]
+      },
+      {
+        "ref": "approved-c",
+        "vector": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8
+        ]
+      }
+    ],
+    "embedding_digest": "5a98f29f239e3ef5b747f67beb27826a08a0b45ac28fbde7017085b8710c0eb1",
+    "reference_set_digest": "61ed34ba802a91d12b5035286677c471f8ce73cb38e6aa6a3a649cb9ac36965f",
+    "scores_bp": [
+      9995,
+      -10000,
+      -455
+    ]
+  },
+  "query": {
+    "note": "query_digest = SHA-256(UTF-8(canonical({\"require\": [...], \"where\": [...]}))) under the record profile; each condition is {field, op, value}.",
+    "text": "where kind = credit.decision and decided_at between \"2026-01-01T00:00:00Z\" and \"2026-03-31T23:59:59Z\" require human_involved = true",
+    "query": {
+      "where": [
+        {
+          "field": "kind",
+          "op": "eq",
+          "value": "credit.decision"
+        },
+        {
+          "field": "decided_at",
+          "op": "between",
+          "value": [
+            "2026-01-01T00:00:00Z",
+            "2026-03-31T23:59:59Z"
+          ]
+        }
+      ],
+      "require": [
+        {
+          "field": "human_involved",
+          "op": "eq",
+          "value": true
+        }
+      ]
+    },
+    "query_digest": "0ccf1a1badbcb95bf5ad4607db84cf1bea321d017e91796d7e682837a6d33333"
+  },
+  "tenant_continuation": {
+    "note": "from_statement_digest = SHA-256(UTF-8(chain payload of the page listing the last position)); the other fields are copied from that page.",
+    "statement": {
+      "chain_tag": "424a79a5237644cf6c7dabbee5c422295f14e55b39040b379b3fa54fb0535144",
+      "length": 3,
+      "from": 1,
+      "to": 3,
+      "links": [
+        {
+          "chain_seq": 1,
+          "leaf_index": 1,
+          "created_at": "2026-09-23T12:00:01.000000Z",
+          "record_digest": "32e89761ab8f7e043274026ee0ef55d1a7ccc99f46ccab49d22d3438f64a0910"
+        },
+        {
+          "chain_seq": 2,
+          "leaf_index": 4,
+          "created_at": "2026-09-23T12:00:04.000000Z",
+          "record_digest": "d6c33eb29ab920ce48e72305f86c903a41c51cf76730e4713620fbe2920ae4b7"
+        },
+        {
+          "chain_seq": 3,
+          "leaf_index": 6,
+          "created_at": "2026-09-23T12:00:06.000000Z",
+          "record_digest": "d8800c515b012bca5252e7df034162682a947d378a34830ed6f8a63f3440f1ad"
+        }
+      ],
+      "links_digest": "f8e3415e745b201da9bcab4e800a310b5b7e7b89515b66c7db0d1fb62f7d8d27",
+      "head": {
+        "tree_size": 7,
+        "root_hash": "2294fbaaa1e8a9151eb29d8d884c3c596b87f62d613b1b6e9c99b45a6fb3f184",
+        "timestamp": "2026-09-23T12:05:00.000Z"
+      }
+    },
+    "from_chain_tag": "424a79a5237644cf6c7dabbee5c422295f14e55b39040b379b3fa54fb0535144",
+    "from_length": 3,
+    "from_last_record_digest": "d8800c515b012bca5252e7df034162682a947d378a34830ed6f8a63f3440f1ad",
+    "from_tree_size": 7,
+    "from_root_hash": "2294fbaaa1e8a9151eb29d8d884c3c596b87f62d613b1b6e9c99b45a6fb3f184",
+    "from_statement_digest": "14778eb3c89fe7fe31bec8b8f9e9ebc3e1645a1e4d0129d05d9e9df2e0a31a00"
+  },
+  "oversight": {
+    "note": "challenge = SHA-256(UTF-8(\"riskrouter-oversight|1|\" + decision_digest + \"|\" + overseer_ref + \"|\" + action)); the passkey signs authenticatorData || SHA-256(clientDataJSON) with ES256 for that challenge. assertion_digest = SHA-256(UTF-8(\"riskrouter-oversight-assertion|1|\" + authenticator_data + \"|\" + client_data_json + \"|\" + signature)), base64url fields; key_thumbprint is RFC 7638.",
+    "decision_digest": "051fd5b0cdadff24987f335a6e5c3a8dc5d26ed58daef6924fff67892a08de4a",
+    "overseer_ref": "analyst-07",
+    "action": "overridden",
+    "rp_id": "localhost",
+    "origin": "http://localhost:9392",
+    "challenge_hex": "43e678aa2fb3824d82087e940a1f350679d46c230b2f716a7a26b3db93ed4e91",
+    "public_key": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "KrtoQfkQYLYSj8VAe7ZfpoZFTP4k6a7ZxAzQQXLXBsI",
+      "y": "7CWoBrHfJVpaI8uHnfBkny8VGh9EdtHJB7OglKsV-Ho"
+    },
+    "key_thumbprint": "eFiBwO8RmeZVw2IMQG8gJO9krAkVD68c13n3ggDW2D8",
+    "assertion": {
+      "credential_id": "fgQ4iDXLcsnUvN0bN8jR0oqyvYcgiLCV5WW4b9wYH_c",
+      "authenticator_data": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAg",
+      "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUS1aNHFpLXpnazJDQ0g2VUNoODFCbm5VYkNNTEwzRnFlaWF6MjVQdFRwRSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6OTM5MiIsImNyb3NzT3JpZ2luIjpmYWxzZSwib3RoZXJfa2V5c19jYW5fYmVfYWRkZWRfaGVyZSI6ImRvIG5vdCBjb21wYXJlIGNsaWVudERhdGFKU09OIGFnYWluc3QgYSB0ZW1wbGF0ZS4gU2VlIGh0dHBzOi8vZ29vLmdsL3lhYlBleCJ9",
+      "signature": "MEUCIQC__cZElZ0MrkW7PURHLO5HWa862kTLDnzrOHT7vJxn4wIgdCfLShLX1Ya9Cvux3gXM-TppPoCWJgOptd-yMSAfRsI"
+    },
+    "assertion_digest": "d214b08ef0fc6fd33fb786b153d89b32e828fcdc1f08f1d537bd333cb7e73004"
+  },
   "retrieval": {
     "note": "retrieved_digest = SHA-256(UTF-8(\"riskrouter-retrieval|1\\n\" || each passage's SHA-256 hex || \"\\n\" ...)), in rank order; an empty passage counts.",
     "passages": [

@@ -1,0 +1,2 @@
+45e0827831e07754c36e456e5e01469b1b8e793c9f29571832c397ef3bde4750  https://ec.europa.eu/tools/lotl/eu-lotl.xml
+671927a2e4482d6a52a47bce0d21d0e002cfa0e9febead323fb60dba57735ff9  https://tsl.belgium.be/tsl-be.xml

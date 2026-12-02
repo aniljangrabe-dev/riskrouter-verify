@@ -20,6 +20,7 @@
  *                   payload is the frozen head payload riskrouter-evidence-head|v2|tree_size|root_hash|timestamp
  *
  *   node tools/pq-cosign.mjs keygen [--out anchors/pq]           once, on the owner's machine (docs/runbooks/pq-key.md)
+ *   node tools/pq-cosign.mjs publish [--out anchors/pq]          on the runner: the public key of the seed in PQ_SIGNING_SEED
  *   node tools/pq-cosign.mjs sign [--api URL] [--key <ring>]     tooling; needs PQ_SIGNING_SEED, skips without it
  *   node tools/pq-cosign.mjs verify <cosignature.json> [--pq-key anchors/pq/log.json] [--key <ring>]
  *                            [--bundle <record-bundle.json>] [--consistency <consistency.json>]
@@ -171,6 +172,20 @@ async function main() {
       console.error(`Wrote ${file} (key ${keyFile.key_id}). Commit it.`);
       console.error('The line below is the private seed. Save it as the GitHub Actions secret PQ_SIGNING_SEED, then clear your terminal. It is not stored anywhere else.');
       console.log(seed.toString('base64'));
+    } else if (mode === 'publish') {
+      // Publish the public key of the seed already in PQ_SIGNING_SEED (set by the owner in GitHub's settings), on the
+      // runner of .github/workflows/pq-publish-key.yml: the seed is read from the environment and never written or shown.
+      const [out = PQ_DIR] = opt(argv, '--out');
+      const file = path.join(out, 'log.json');
+      if (fs.existsSync(file)) throw new Error(`${file} exists: a second key is a rotation (docs/runbooks/pq-key.md), never a rerun`);
+      const raw = process.env.PQ_SIGNING_SEED;
+      if (!raw) throw new Error('PQ_SIGNING_SEED is not set: add the repository secret first (docs/runbooks/pq-key.md)');
+      const seed = Buffer.from(raw.trim(), 'base64');
+      if (seed.length !== 32 || seed.toString('base64') !== raw.trim()) throw new Error('PQ_SIGNING_SEED is not 32 bytes of base64');
+      const { keyFile } = keyFromSeed(seed);
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(keyFile, null, 2) + '\n', { flag: 'wx' });
+      console.log(`Wrote ${file}: key ${keyFile.key_id}`);
     } else if (mode === 'sign') {
       const [api = 'https://api.riskrouter.eu', a1] = opt(argv, '--api');
       const [keyLoc] = opt(a1, '--key');
