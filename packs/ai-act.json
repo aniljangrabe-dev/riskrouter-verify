@@ -627,6 +627,114 @@
    }
   },
   {
+   "kind": "ai.content-tiles",
+   "title": "Generated image sealed tile by tile",
+   "when": "When a generated image is published and may later be shown cropped: the root of a Merkle tree over the SHA-256 of each 32-pixel tile of its pixels is sealed, so a lossless crop of it can later be matched to the sealed image tile by tile, without the whole image.",
+   "fields": [
+    {
+     "name": "system_ref",
+     "type": "reference",
+     "required": true,
+     "description": "Your reference for the generating system.",
+     "evidences": [
+      "ai-50-2"
+     ]
+    },
+    {
+     "name": "content_digest",
+     "type": "digest",
+     "required": true,
+     "description": "SHA-256 of the image file exactly as published.",
+     "evidences": [
+      "ai-50-2"
+     ]
+    },
+    {
+     "name": "image_width",
+     "type": "integer",
+     "min": 1,
+     "required": true,
+     "description": "Width of the image in pixels.",
+     "evidences": [
+      "ai-50-2"
+     ]
+    },
+    {
+     "name": "image_height",
+     "type": "integer",
+     "min": 1,
+     "required": true,
+     "description": "Height of the image in pixels.",
+     "evidences": [
+      "ai-50-2"
+     ]
+    },
+    {
+     "name": "tile_size",
+     "type": "integer",
+     "min": 8,
+     "required": true,
+     "description": "Side of a tile in pixels (32).",
+     "evidences": [
+      "ai-50-2"
+     ]
+    },
+    {
+     "name": "tile_cols",
+     "type": "integer",
+     "min": 1,
+     "required": true,
+     "description": "Whole tiles across (image_width divided by tile_size, rounded down).",
+     "evidences": [
+      "ai-50-2"
+     ]
+    },
+    {
+     "name": "tile_rows",
+     "type": "integer",
+     "min": 1,
+     "required": true,
+     "description": "Whole tiles down (image_height divided by tile_size, rounded down).",
+     "evidences": [
+      "ai-50-2"
+     ]
+    },
+    {
+     "name": "tiles_root",
+     "type": "digest",
+     "required": true,
+     "description": "RFC 6962 root over the tiles in row order; each leaf is SHA-256 of the tile's pixels as 8-bit RGBA, row by row (riskrouter-tiles|1).",
+     "evidences": [
+      "ai-50-2"
+     ]
+    },
+    {
+     "name": "generated_at",
+     "type": "timestamp",
+     "required": true,
+     "description": "When it was generated, UTC.",
+     "evidences": [
+      "ai-50-2"
+     ]
+    }
+   ],
+   "example": {
+    "pack": "ai-act",
+    "pack_version": 1,
+    "kind": "ai.content-tiles",
+    "record_id": "gen-2026-12-05-0014",
+    "system_ref": "image-studio",
+    "content_digest": "3b5d7f9a1c3e5b7d9f1a3c5e7b9d1f3a5c7e9b1d3f5a7c9e1b3d5f7a9c1e3b5d",
+    "image_width": 1024,
+    "image_height": 768,
+    "tile_size": 32,
+    "tile_cols": 32,
+    "tile_rows": 24,
+    "tiles_root": "9d1f3a5c7e9b1d3f5a7c9e1b3d5f7a9c1e3b5d7f9a1c3e5b7d9f1a3c5e7b9d1f",
+    "generated_at": "2026-12-05T09:40:11Z"
+   }
+  },
+  {
    "kind": "ai.training-data",
    "title": "Training, validation or test data set fixed",
    "when": "Each time a data set used to train, validate or test a model is fixed: sealed by the fingerprint of its manifest (every file and its SHA-256), with the records of where the data came from and how it was prepared, so a later question about which data a model learned from has one answer.",

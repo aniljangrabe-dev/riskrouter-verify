@@ -243,6 +243,35 @@ export async function linksDigest(links) {
   return sha256(new TextEncoder().encode(links.map(chainLine).join('')));
 }
 
+/**
+ * The blind form (docs/completeness.md, "Without positions"): the same chain, stated without where or when each record
+ * sits in the log. Line: chain_seq|record_digest\n; digests_digest = SHA-256 of the lines for positions 1 to length;
+ * payload: riskrouter-evidence-chain-blind|v1|chain_tag|length|tree_size|root_hash|timestamp|digests_digest.
+ */
+export const BLIND_CHAIN_FORMAT = 'riskrouter-evidence-chain-blind|v1';
+export const blindLine = ({ chain_seq, record_digest }) => `${chain_seq}|${record_digest}\n`;
+export async function blindDigest(links) {
+  return sha256(new TextEncoder().encode(links.map(blindLine).join('')));
+}
+export function blindChainPayload({ chain_tag, length, head, digests_digest }) {
+  return ['riskrouter-evidence-chain-blind', 'v1', chain_tag, String(length), String(head.tree_size), head.root_hash, head.timestamp, digests_digest].join('|');
+}
+
+/**
+ * Blind heads (docs/blind-witnessing.md): a log commits to its head for each epoch without showing it, so witnesses can
+ * cosign and compare commitments without learning the log's size, root or timing. Frozen with vector blind_head:
+ *   commitment  SHA-256(UTF-8("riskrouter-blind-commit|1|" origin "|" epoch "|" nonce_hex "|" tree_size "|" root_hash))
+ *   payload     riskrouter-blind-head|1|origin|epoch|commitment                  (signed by the log's head key)
+ *   cosign      riskrouter-blind-cosign|1|witness_id|origin|epoch|commitment|cosigned_at   (signed by a witness)
+ */
+export const BLIND_HEAD_FORMAT = 'riskrouter-blind-head|1';
+export async function blindCommitment({ origin, epoch, nonce_hex, tree_size, root_hash }) {
+  return sha256(new TextEncoder().encode(['riskrouter-blind-commit', '1', origin, String(epoch), nonce_hex, String(tree_size), root_hash].join('|')));
+}
+export const blindHeadPayload = ({ origin, epoch, commitment }) => ['riskrouter-blind-head', '1', origin, String(epoch), commitment].join('|');
+export const blindCosignPayload = ({ witness_id, origin, epoch, commitment, cosigned_at }) =>
+  ['riskrouter-blind-cosign', '1', witness_id, origin, String(epoch), commitment, cosigned_at].join('|');
+
 export function chainPayload({ chain_tag, length, head, from, to, links_digest }) {
   return ['riskrouter-evidence-chain', 'v1', chain_tag, String(length), String(head.tree_size), head.root_hash, head.timestamp,
     String(from), String(to), links_digest].join('|');

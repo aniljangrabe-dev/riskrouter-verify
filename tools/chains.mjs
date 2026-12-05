@@ -32,12 +32,14 @@
  */
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { chainPayload, linksDigest, headPayload, CHAIN_FORMAT, CHAIN_GENESIS } from './merkle.mjs';
+import { chainPayload, linksDigest, headPayload, CHAIN_FORMAT, CHAIN_GENESIS, blindDigest, blindChainPayload, BLIND_CHAIN_FORMAT } from './merkle.mjs';
 import { recordDigest } from './records.mjs';
 import { pickKey } from './keyring.mjs';
 
 export const COMPLETENESS_FORMAT = 'riskrouter-completeness-bundle|1';
 export const SPOT_CHECK_FORMAT = 'riskrouter-spot-check-bundle|1';
+export const BLIND_COMPLETENESS_FORMAT = 'riskrouter-blind-completeness|1';
+export { BLIND_CHAIN_FORMAT };
 export { CHAIN_FORMAT, CHAIN_GENESIS };
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -81,7 +83,7 @@ function verifyP256(published, payload, signatureB64) {
   }
 }
 
-function signatureLine(ring, payload, signature, what) {
+export function signatureLine(ring, payload, signature, what) {
   if (!ring) return { skipped: `${what}: no key supplied (--key), signature not checked` };
   if (!signature) return { failed: `${what}: carries no signature` };
   if (signature.signed_payload && signature.signed_payload !== payload) return { failed: `${what}: the signature covers different content than the file claims` };
@@ -202,6 +204,45 @@ export async function checkCompleteness(bundle, ring) {
   lines.push(gaps === 0
     ? { ok: `complete: all ${last} record${last === 1 ? '' : 's'} of the chain ${bundle.as_of ? `sealed by ${bundle.as_of}` : `as of tree size ${s.head.tree_size}`} are shown, in order, none missing` }
     : { failed: `not complete: ${gaps} of ${last} position${last === 1 ? '' : 's'} not shown or not the record sealed` });
+  return lines;
+}
+
+/**
+ * Every record of a chain, without where or when each sits in the log (docs/completeness.md, "Without positions"):
+ * the log's blind statement (riskrouter-evidence-chain-blind|v1) and the records. Each record carries its chain_tag,
+ * chain_seq and chain_prev; positions 1 to length must each be shown once, point at the one before, and together give
+ * digests_digest. Bundle: { format: riskrouter-blind-completeness|1, statement, records: [{ record, salt_hex }] }.
+ */
+export async function checkBlindCompleteness(bundle, ring) {
+  const lines = [];
+  const st = bundle?.statement;
+  if (bundle?.format !== BLIND_COMPLETENESS_FORMAT) return [{ failed: `not a ${BLIND_COMPLETENESS_FORMAT} bundle` }];
+  if (!st || st.format !== BLIND_CHAIN_FORMAT || !HEX64.test(String(st.chain_tag)) || !HEX64.test(String(st.digests_digest))) return [{ failed: 'blind chain: carries no blind statement' }];
+  if (!Number.isSafeInteger(st.length) || st.length < 0 || !st.head || !HEX64.test(String(st.head.root_hash))) return [{ failed: 'blind chain: the length or the head is malformed' }];
+  lines.push(st.chain_signature ? signatureLine(ring, blindChainPayload(st), st.chain_signature, 'blind chain statement')
+    : { failed: `blind chain statement: unsigned${st.chain_signature_unavailable ? ` (${st.chain_signature_unavailable})` : ''}` });
+  if (st.signature) lines.push(signatureLine(ring, headPayload(st.head), st.signature, 'evidence head'));
+  const bySeq = new Map();
+  const shown = indexRecords(bundle.records, lines);
+  for (const [digest, record] of shown) {
+    if (record?.chain_tag !== st.chain_tag) { lines.push({ skipped: 'a record shown is in another chain, and is left aside' }); continue; }
+    if (bySeq.has(record.chain_seq)) return [...lines, { failed: `blind chain: two records shown say they are position ${record.chain_seq}` }];
+    bySeq.set(record.chain_seq, { digest, record });
+  }
+  let previous = CHAIN_GENESIS;
+  const links = [];
+  for (let seq = 1; seq <= st.length; seq++) {
+    const at = bySeq.get(seq);
+    if (!at) return [...lines, { failed: `not complete: position ${seq} of ${st.length} is not shown` }];
+    if (at.record.chain_prev !== previous) return [...lines, { failed: `position ${seq}: chain_prev is not the digest of position ${seq - 1}` }];
+    links.push({ chain_seq: seq, record_digest: at.digest });
+    previous = at.digest;
+  }
+  const beyond = [...bySeq.keys()].filter((s) => s > st.length).length;
+  if (await blindDigest(links) !== st.digests_digest) return [...lines, { failed: 'not complete: the records shown are not the ones the log holds in this chain (digests_digest differs)' }];
+  lines.push({ ok: `complete: all ${st.length} record${st.length === 1 ? '' : 's'} of the chain as of tree size ${st.head.tree_size} are shown, in order, and the log holds no other; where and when each sits in the log is not shown` });
+  if (beyond) lines.push({ skipped: `${beyond} record${beyond === 1 ? '' : 's'} shown after the statement's length (later than its head)` });
+  lines.push({ skipped: 'each record\'s own inclusion proof: it would show its place in the log; the log\'s signature on the statement stands for it' });
   return lines;
 }
 

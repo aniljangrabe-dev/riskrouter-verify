@@ -43,8 +43,8 @@ import { canonicalRecord, recordDigest, acceptableRecord, checkBundleRecord, BUN
   DISCLOSURE_BUNDLE_FORMAT, checkDisclosure, fieldSalt, fieldCommitment, sealedRecord, inferenceModelDigest, inferenceNonce } from './records.mjs';
 import { deriveH as zkDeriveH, encodePoint as zkEncode, modelDigest as zkModelDigest, verify as zkVerify, verifyTree as zkVerifyTree, verifyForest as zkVerifyForest, commitValue as zkCommitValue, verifyPredicate as zkVerifyPredicate, verifyBalance as zkVerifyBalance } from './zk.mjs';
 import { verify as mldsaVerify } from './mldsa.mjs';
-import { chainPayload, linksDigest, CHAIN_FORMAT } from './merkle.mjs';
-import { verifyChainStatement, checkCompleteness, checkSpotCheck, selectSample, COMPLETENESS_FORMAT, SPOT_CHECK_FORMAT } from './chains.mjs';
+import { chainPayload, linksDigest, CHAIN_FORMAT, blindDigest, blindChainPayload, blindCommitment, blindHeadPayload, blindCosignPayload } from './merkle.mjs';
+import { verifyChainStatement, checkCompleteness, checkSpotCheck, checkBlindCompleteness, selectSample, COMPLETENESS_FORMAT, SPOT_CHECK_FORMAT, BLIND_COMPLETENESS_FORMAT } from './chains.mjs';
 import { verifyTimestampFile, TIMESTAMP_FORMAT } from './tsa.mjs';
 import { checkpointText, keyId, verifyNote, tilePath } from './note.mjs';
 import { statementDigest, parseSign1, sigStructure } from './cose.mjs';
@@ -54,6 +54,10 @@ import { checkLineage, LINEAGE_FORMAT, stepContext as massStepContext } from './
 import { checkGuardrail, FORMAT as GUARDRAIL_FORMAT, score as guardrailScore } from './guardrail.mjs';
 import { checkDossier, FORMAT as QUERY_DOSSIER_FORMAT, queryDigest, parseQuery as parseQueryText } from './query.mjs';
 import { checkDrillReceipt, RECEIPT_FORMAT as RESTORE_DRILL_FORMAT } from './drill-receipt.mjs';
+import { checkHistoryReceipt, HISTORY_FORMAT } from './history-receipt.mjs';
+import { checkCropProof, CROP_PROOF_FORMAT } from './crop-proof.mjs';
+import { checkBlindOpening, BLIND_OPENING_FORMAT } from './blind-head.mjs';
+import { checkUsageReport, REPORT_FORMAT as USAGE_REPORT_FORMAT } from './usage-report.mjs';
 import { checkOversight, FORMAT as OVERSIGHT_FORMAT, challenge as oversightChallenge, assertionDigest as oversightAssertionDigest, verifyAssertion } from './oversight.mjs';
 
 export const RESULT_FORMAT = 'riskrouter-conformance-result|1';
@@ -161,6 +165,19 @@ export function buildCases(v) {
     add('chain.links_digest', { links: [] }, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
     const { links, ...statement } = v.chain.statement;
     add('chain.payload', { statement }, v.chain.payload);
+  }
+  // Blind heads (docs/blind-witnessing.md): the commitment, and what the log and a witness sign.
+  if (v.blind_head) {
+    const b = v.blind_head;
+    add('blind.commitment', { origin: b.origin, epoch: b.epoch, nonce_hex: b.nonce_hex, tree_size: b.tree_size, root_hash: b.root_hash }, b.commitment);
+    add('blind.head_payload', { origin: b.origin, epoch: b.epoch, commitment: b.commitment }, b.payload);
+    add('blind.cosign_payload', { witness_id: b.cosign.witness_id, origin: b.origin, epoch: b.epoch, commitment: b.commitment, cosigned_at: b.cosign.cosigned_at }, b.cosign.payload);
+  }
+  // Without positions (docs/completeness.md): the blind digest and the blind statement's payload.
+  if (v.chain_blind) {
+    add('chain.blind_digest', { links: v.chain_blind.statement.links }, v.chain_blind.statement.digests_digest);
+    const { links, ...statement } = v.chain_blind.statement;
+    add('chain.blind_payload', { statement }, v.chain_blind.payload);
   }
   // Spot checks (docs/spot-checks.md): the positions a seed selects.
   for (const s of v.spot_checks || []) add('spot_check.select', { seed: s.seed, population: s.population, sample: s.sample }, s.positions.join(','));
@@ -316,6 +333,11 @@ export async function referenceAnswer(c) {
     case 'cose.sig_structure': return Buffer.from(sigStructure(Buffer.from(i.protected_hex, 'hex'), Buffer.from(i.payload_hex, 'hex'))).toString('hex');
     case 'chain.links_digest': return linksDigest(i.links);
     case 'chain.payload': return chainPayload(i.statement);
+    case 'chain.blind_digest': return blindDigest(i.links);
+    case 'blind.commitment': return blindCommitment(i);
+    case 'blind.head_payload': return blindHeadPayload(i);
+    case 'blind.cosign_payload': return blindCosignPayload(i);
+    case 'chain.blind_payload': return blindChainPayload(i.statement);
     case 'spot_check.select': return selectSample(i.seed, i.population, i.sample).join(',');
     case 'disclosure.field_salt': return fieldSalt(i.secret_hex, i.name);
     case 'disclosure.commitment': return fieldCommitment(i.field_salt_hex, i.name, i.value);
@@ -536,6 +558,8 @@ export async function checkArtefact(doc, ring) {
     for (const l of (await verifyChainStatement(doc, ring)).lines) push(l);
   } else if (fmt === COMPLETENESS_FORMAT) {
     for (const l of await checkCompleteness(doc, ring)) push(l);
+  } else if (fmt === BLIND_COMPLETENESS_FORMAT) {
+    for (const l of await checkBlindCompleteness(doc, ring)) push(l);
   } else if (fmt === SPOT_CHECK_FORMAT) {
     for (const l of await checkSpotCheck(doc, ring)) push(l);
   } else if (fmt === COSEAL_FORMAT) {
@@ -620,6 +644,18 @@ export async function checkArtefact(doc, ring) {
     // Spot-checked weight tiles against a sealed commitment (docs/weight-spot-checks.md).
     const verifyHead = async (head, sig) => { try { const k = pickKey(ring, sig.key_id); return crypto.verify('sha256', Buffer.from(headPayload(head), 'utf8'), { key: crypto.createPublicKey({ key: k.public_key, format: 'jwk' }), dsaEncoding: 'ieee-p1363' }, Buffer.from(sig.signature, 'base64')); } catch { return false; } };
     for (const l of await checkWeightSpotCheck(doc, { ring, checkBundle: checkArtefact, verifyHead })) push(l);
+  } else if (fmt === USAGE_REPORT_FORMAT) {
+    // One source's RAG uses, none hidden (docs/rag-usage.md).
+    for (const l of await checkUsageReport(doc, { ring })) push(l);
+  } else if (fmt === BLIND_OPENING_FORMAT) {
+    // A blind head's opening (docs/blind-witnessing.md); witness keys are the checker's to supply, not the file's.
+    for (const l of await checkBlindOpening(doc, { ring })) push(l);
+  } else if (fmt === CROP_PROOF_FORMAT) {
+    // Tiles of a cropped image, matched to an image sealed tile by tile (docs/crop-provenance.md).
+    for (const l of await checkCropProof(doc, { ring, checkBundle: checkArtefact })) push(l);
+  } else if (fmt === HISTORY_FORMAT) {
+    // One fixed-size receipt for a whole chain, checked against the holder's journal (docs/history-receipts.md).
+    for (const l of await checkHistoryReceipt(doc, { ring })) push(l);
   } else if (fmt === RESTORE_DRILL_FORMAT) {
     // A restore drill's result, sealed the day it ran (docs/restore-drill-receipts.md).
     for (const l of await checkDrillReceipt(doc, { ring, checkBundle: checkArtefact })) push(l);

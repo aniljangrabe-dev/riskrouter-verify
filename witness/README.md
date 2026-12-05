@@ -70,6 +70,16 @@ head the log did not sign. The same size with another root, or a larger head the
 is a split view: it raises the alarm, keeps both log-signed heads, and stops co-signing that log. The comparison is
 served at `/gossip/<log>.json`. Peers are read only in the witness's own round, never because someone asked.
 
+### Blind logs
+
+A log whose heads are not public (a firm's own log, run with epochs on) can be witnessed by commitment alone: add
+`"blind": true` to its entry in `logs`. Each round the witness reads `/api/v2/evidence/blind-head`, checks the log's
+signature, keeps that epoch's commitment for good, and cosigns it at `/blind/<log>/latest.json` and
+`/blind/<log>/epoch-<n>.json`. Gossip then compares commitments epoch by epoch: a second commitment for an epoch, signed
+by the log, is the alarm. Neither the witness nor its peers ever see the log's size, root or timing, and what a witness
+cannot check blind, that each epoch's head extends the last, is checked by whoever the firm gives the openings to
+(`tools/blind-head.mjs`). See docs/blind-witnessing.md.
+
 `run` without `--every` does one round and exits 0 when all is well, 2 when an alarm stands for any
 log, and 1 when no log could be co-signed.
 

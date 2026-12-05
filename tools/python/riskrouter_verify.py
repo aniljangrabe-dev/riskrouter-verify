@@ -31,6 +31,8 @@ FILE may be any of:
     a selective disclosure          riskrouter-disclosure-bundle|1       (some fields of a sealed record, the rest still sealed)
     a chain statement               riskrouter-evidence-chain|v1         (what the log holds in one completeness chain)
     a completeness bundle           riskrouter-completeness-bundle|1     (every record of a chain: none left out)
+    the same, without positions     riskrouter-blind-completeness|1      (every record of a chain, not where it sits)
+    a RAG usage report              riskrouter-usage-report|1            (one source's uses, none hidden)
     a spot-check bundle             riskrouter-spot-check-bundle|1       (the records a Bitcoin block hash selected)
     a co-sealed record              riskrouter-coseal|1                  (the same record, signed by two parties)
     an RFC 3161 head timestamp      riskrouter-head-timestamp|1          (--key checks our signature on the head too;
@@ -39,6 +41,9 @@ FILE may be any of:
     a head anchored in Bitcoin      evidence-head-N.payload.CALENDAR.ots (binary; its payload file beside it)
     a list of v1 ledger rows
     a C2SP checkpoint (signed note)  c2sp.org/tlog-checkpoint           (needs --vkey; --witness-vkey, repeatable)
+    a whole-history receipt         riskrouter-history-receipt|1        (--journal; --vkey, --witness-vkey)
+    a crop proof                    riskrouter-crop-proof|1             (--image: the cropped PNG)
+    a blind head's opening          riskrouter-blind-opening|1          (--witness-key, repeatable)
     a SCITT COSE Receipt, or a Transparent Statement carrying ours (binary; needs --key; --statement optional)
 
 Exit status: 0 verified, 1 not verified, 2 usage.
@@ -693,6 +698,80 @@ def check_completeness(doc, published=None):
         previous = link["record_digest"]
     lines.append((True, "complete: all %d records of the chain are shown, in order, none missing" % last) if gaps == 0
                  else (False, "NOT complete: %d of %d positions not shown or not the record sealed" % (gaps, last)))
+    return lines
+
+
+def chain_blind_digest(links):
+    """Without positions: SHA-256 over chain_seq|record_digest, each line ending in a newline."""
+    return sha256_hex("".join("%d|%s\n" % (l["chain_seq"], l["record_digest"]) for l in links).encode("utf-8"))
+
+
+def blind_chain_payload(st):
+    """Frozen: what the log signs about a chain without positions."""
+    h = st["head"]
+    return "|".join(["riskrouter-evidence-chain-blind", "v1", st["chain_tag"], str(st["length"]), str(h["tree_size"]),
+                     h["root_hash"], h["timestamp"], st["digests_digest"]])
+
+
+def check_blind_completeness(doc, published=None):
+    """Every record of a chain without where or when each sits in the log (docs/completeness.md)."""
+    st = doc.get("statement") if isinstance(doc, dict) else None
+    if not isinstance(st, dict) or st.get("format") != "riskrouter-evidence-chain-blind|v1" \
+            or not HEX64.match(str(st.get("chain_tag"))) or not HEX64.match(str(st.get("digests_digest"))):
+        return [(False, "blind chain: carries no blind statement")]
+    head = st.get("head")
+    if not _whole_number(st.get("length")) or st["length"] < 0 or not isinstance(head, dict) or not HEX64.match(str(head.get("root_hash"))):
+        return [(False, "blind chain: the length or the head is malformed")]
+    lines = []
+    if st.get("chain_signature"):
+        lines.append(_signed_line(blind_chain_payload(st), st["chain_signature"], published, "blind chain statement"))
+    else:
+        lines.append((False, "blind chain statement: unsigned"))
+    if st.get("signature"):
+        lines.append(_signed_line(head_payload(head), st["signature"], published, "evidence head"))
+    found = _records_by_digest(doc.get("records"), lines)
+    by_seq = {}
+    for digest, record in found.items():
+        if not isinstance(record, dict) or record.get("chain_tag") != st["chain_tag"]:
+            lines.append((None, "a record shown is in another chain, and is left aside"))
+            continue
+        if record.get("chain_seq") in by_seq:
+            return lines + [(False, "blind chain: two records shown say they are position %s" % record.get("chain_seq"))]
+        by_seq[record.get("chain_seq")] = (digest, record)
+    previous, links = CHAIN_GENESIS, []
+    for seq in range(1, st["length"] + 1):
+        if seq not in by_seq:
+            return lines + [(False, "NOT complete: position %d of %d is not shown" % (seq, st["length"]))]
+        digest, record = by_seq[seq]
+        if record.get("chain_prev") != previous:
+            return lines + [(False, "position %d: chain_prev is not the digest of position %d" % (seq, seq - 1))]
+        links.append({"chain_seq": seq, "record_digest": digest})
+        previous = digest
+    if chain_blind_digest(links) != st["digests_digest"]:
+        return lines + [(False, "NOT complete: the records shown are not the ones the log holds in this chain (digests_digest differs)")]
+    lines.append((True, "complete: all %d records of the chain as of tree size %s are shown, in order, and the log holds no other; their places in the log are not shown"
+                  % (st["length"], head.get("tree_size"))))
+    lines.append((None, "each record's own inclusion proof: it would show its place in the log; the log's signature on the statement stands for it"))
+    return lines
+
+
+def check_usage_report(doc, published=None):
+    """A rights holder's RAG usage report (docs/rag-usage.md): a blind completeness bundle of ai.usage records."""
+    if not isinstance(doc, dict) or doc.get("format") != "riskrouter-usage-report|1" or not isinstance(doc.get("source_ref"), str):
+        return [(False, "not a riskrouter-usage-report|1 file")]
+    bundle = doc.get("bundle") or {}
+    lines = check_blind_completeness(bundle, published)
+    if any(ok is False for ok, _ in lines):
+        return lines
+    tag = (bundle.get("statement") or {}).get("chain_tag")
+    records = [r.get("record") for r in bundle.get("records") or [] if isinstance(r, dict) and isinstance(r.get("record"), dict) and r["record"].get("chain_tag") == tag]
+    for r in records:
+        if r.get("kind") != "ai.usage" or r.get("source_ref") != doc["source_ref"] or not HEX64.match(str(r.get("retrieval_digest"))) \
+                or not _whole_number(r.get("passages")) or r["passages"] < 1:
+            return lines + [(False, "usage: position %s is not an ai.usage of %s" % (r.get("chain_seq"), doc["source_ref"]))]
+    passages = sum(r["passages"] for r in records)
+    lines.append((True, "usage: %s was used by %d retrieval(s) (%d passage(s)), all the log holds for it" % (doc["source_ref"], len(records), passages)))
+    lines.append((None, "that every retrieval which used this content was recorded in the chain: an auditor checks it against the retrieval records"))
     return lines
 
 
@@ -1897,6 +1976,332 @@ def verify_drill_receipt(doc, published=None):
     lines.append((None, "not shown: that the backup held everything the production database held"))
     return lines
 
+HISTORY_FORMAT = "riskrouter-history-receipt|1"
+
+
+def history_links_from_journal(text, tag):
+    """The links of one chain, rebuilt from a recorder journal: recorded entries only, in chain order."""
+    entries = {}
+    for raw in text.split("\n"):
+        if not raw.strip():
+            continue
+        try:
+            l = json.loads(raw)
+        except ValueError:
+            continue
+        d = l.get("record_digest") if isinstance(l, dict) else None
+        if not isinstance(d, str) or not HEX64.match(d):
+            continue
+        e = entries.setdefault(d, {"record_digest": d})
+        if l.get("type") == "pending" and l.get("chain_tag"):
+            e["chain_tag"], e["chain_seq"] = l["chain_tag"], l.get("chain_seq")
+        if l.get("type") == "recorded":
+            e["leaf_index"], e["created_at"] = l.get("leaf_index"), l.get("created_at")
+    out = [{"chain_seq": e["chain_seq"], "leaf_index": e["leaf_index"], "created_at": e["created_at"], "record_digest": e["record_digest"]}
+           for e in entries.values() if e.get("chain_tag") == tag and _whole_number(e.get("leaf_index"))]
+    return sorted(out, key=lambda e: e["chain_seq"])
+
+
+def _default_witness_trust():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for base in (os.path.join(here, "..", "..", "anchors", "checkpoint"), os.path.join(here, "anchors", "checkpoint")):
+        try:
+            vkey = open(os.path.join(base, "log.vkey"), "r", encoding="utf-8").read().strip()
+            witnesses = [w["vkey"] for w in _load(os.path.join(base, "witnesses.json"))["witnesses"]]
+            return vkey, witnesses
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None, []
+
+
+def verify_history_receipt(doc, published=None, links=None, log_vkey=None, witness_vkeys=None):
+    """A fixed-size receipt for a whole chain (docs/history-receipts.md): [(ok, line), ...]; ok None is a note."""
+    st = doc.get("chain") if isinstance(doc, dict) else None
+    if not isinstance(st, dict) or st.get("format") != "riskrouter-evidence-chain|v1" \
+            or not HEX64.match(str(st.get("chain_tag"))) or not HEX64.match(str(st.get("links_digest"))):
+        return [(False, "history: carries no chain statement")]
+    length = st.get("length")
+    if not _whole_number(length) or length < 0 or st.get("from") != 1 or st.get("to") != length:
+        return [(False, "history: the statement is not of the whole chain (from 1 to its length)")]
+    head = st.get("head")
+    try:
+        size = int(head["tree_size"])
+        assert HEX64.match(str(head["root_hash"]))
+    except (TypeError, KeyError, ValueError, AssertionError):
+        return [(False, "history: carries no head")]
+    lines = []
+    if links is not None:
+        within = [l for l in links if _whole_number(l.get("leaf_index")) and l["leaf_index"] < size]
+        later = len(links) - len(within)
+        have = set(l.get("chain_seq") for l in within)
+        missing = [p for p in range(1, length + 1) if p not in have][:5]
+        beyond = [l["chain_seq"] for l in within if _whole_number(l.get("chain_seq")) and l["chain_seq"] > length]
+        if missing:
+            lines.append((False, "history: the log holds position(s) %s that your journal does not" % ", ".join(str(p) for p in missing)))
+        if beyond:
+            lines.append((False, "history: your journal holds position(s) %s inside the head's tree that the log does not list" % ", ".join(str(p) for p in beyond[:5])))
+        if missing or beyond:
+            return lines
+        got, _ = verify_chain_statement(dict(st, links=sorted(within, key=lambda l: l["chain_seq"])), published)
+        for ok, line in got:
+            if ok is False and "links_digest" in line:
+                line = "history: your journal's links do not produce links_digest: a position differs between your journal and the log"
+            lines.append((ok, line))
+        if all(ok is not False for ok, _ in got):
+            lines.append((True, "history: your journal agrees with the log on all %d positions%s"
+                          % (length, " (and holds %d more, recorded after this head)" % later if later else "")))
+    else:
+        lines.append(_signed_line(chain_payload(st), st.get("chain_signature"), published, "chain statement"))
+        lines.append(_signed_line(head_payload(head), st.get("signature"), published, "evidence head"))
+        lines.append((None, "history: the %d positions themselves: give your journal (--journal) to check them against links_digest" % length))
+    if log_vkey is None:
+        log_vkey, default_witnesses = _default_witness_trust()
+        if witness_vkeys is None:
+            witness_vkeys = default_witnesses
+    w = doc.get("witnessed")
+    if not w:
+        lines.append((None, "witnesses: the receipt carries no cosigned checkpoint, so only our signature backs the head"))
+    elif not log_vkey:
+        lines.append((None, "witnesses: no checkpoint key supplied (--vkey), the cosigned checkpoint not checked"))
+    else:
+        lines.append(_history_witnessed(w, size, head["root_hash"], log_vkey, witness_vkeys or []))
+    lines.append((None, "not shown: that every record that should have been chained was; the receipt states what the chain holds"))
+    lines.append((None, "not a zero-knowledge proof: our signed statement, backed by the witnesses that cosigned a later checkpoint"))
+    return lines
+
+
+def _history_witnessed(w, size, root, log_vkey, witness_vkeys):
+    try:
+        log_key = parse_vkey(log_vkey)
+        note = str(w.get("checkpoint") or "")
+        ours = verify_note(note, [log_key])
+        if not ours["ok"]:
+            return (False, "witnesses: the checkpoint: " + ours["reason"])
+        cp = parse_checkpoint(ours["text"])
+    except ValueError as e:
+        return (False, "witnesses: the checkpoint: %s" % e)
+    if cp["origin"] != log_key["name"]:
+        return (False, "witnesses: the checkpoint names origin %s, not %s" % (cp["origin"], log_key["name"]))
+    names = []
+    for v in witness_vkeys:
+        wk = parse_vkey(v)
+        if not any(l.startswith("\u2014 %s " % wk["name"]) for l in note.split("\n")):
+            continue
+        r = verify_note(note, [wk])
+        if not r["ok"]:
+            return (False, "witnesses: %s: %s" % (wk["name"], r["reason"]))
+        names.append(wk["name"])
+    if not names:
+        return (False, "witnesses: no witness you trust cosigned the checkpoint")
+    if cp["tree_size"] < size:
+        return (False, "witnesses: the checkpoint (size %d) is older than the head (size %d)" % (cp["tree_size"], size))
+    proof = w.get("consistency") if isinstance(w.get("consistency"), list) else []
+    if size and not verify_consistency(size, cp["tree_size"], root, cp["root_hash"], proof):
+        return (False, "witnesses: the head (size %d) is not consistent with the cosigned checkpoint (size %d)" % (size, cp["tree_size"]))
+    return (True, "witnesses: %d witness(es) (%s) cosigned a checkpoint of size %d that extends the head" % (len(names), ", ".join(names), cp["tree_size"]))
+
+CROP_PROOF_FORMAT = "riskrouter-crop-proof|1"
+
+
+def read_png_rgba(data):
+    """An 8-bit, non-interlaced PNG as (width, height, RGBA bytes). Standard library only (zlib)."""
+    import zlib as _zlib
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos, ihdr, plte, trns, idat = 8, None, None, None, []
+    while pos + 12 <= len(data):
+        n = int.from_bytes(data[pos:pos + 4], "big")
+        kind, body = data[pos + 4:pos + 8], data[pos + 8:pos + 8 + n]
+        if kind == b"IHDR":
+            ihdr = (int.from_bytes(body[0:4], "big"), int.from_bytes(body[4:8], "big"), body[8], body[9], body[12])
+        elif kind == b"PLTE":
+            plte = body
+        elif kind == b"tRNS":
+            trns = body
+        elif kind == b"IDAT":
+            idat.append(body)
+        elif kind == b"IEND":
+            break
+        pos += n + 12
+    if ihdr is None:
+        raise ValueError("a PNG without IHDR")
+    w, h, depth, color, interlace = ihdr
+    ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color)
+    if depth != 8 or interlace or ch is None:
+        raise ValueError("only 8-bit, non-interlaced PNGs are read")
+    raw = _zlib.decompress(b"".join(idat))
+    stride = w * ch
+    if len(raw) != h * (stride + 1):
+        raise ValueError("the PNG image data is not the size its header says")
+    px = bytearray(h * stride)
+    prev = bytearray(stride)
+    for y in range(h):
+        ft = raw[y * (stride + 1)]
+        line = raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)]
+        cur = bytearray(stride)
+        for x in range(stride):
+            a = cur[x - ch] if x >= ch else 0
+            b = prev[x]
+            c = prev[x - ch] if x >= ch else 0
+            if ft == 0:
+                pr = 0
+            elif ft == 1:
+                pr = a
+            elif ft == 2:
+                pr = b
+            elif ft == 3:
+                pr = (a + b) >> 1
+            elif ft == 4:
+                q = a + b - c
+                pa, pb, pc = abs(q - a), abs(q - b), abs(q - c)
+                pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+            else:
+                raise ValueError("an unknown PNG filter")
+            cur[x] = (line[x] + pr) & 255
+        px[y * stride:(y + 1) * stride] = cur
+        prev = cur
+    out = bytearray(w * h * 4)
+    for i in range(w * h):
+        v = px[i * ch:i * ch + ch]
+        alpha = 255
+        if color == 0:
+            r = g = bl = v[0]
+            if trns is not None and len(trns) >= 2 and int.from_bytes(trns[0:2], "big") == v[0]:
+                alpha = 0
+        elif color == 2:
+            r, g, bl = v[0], v[1], v[2]
+            if trns is not None and len(trns) >= 6 and (int.from_bytes(trns[0:2], "big"), int.from_bytes(trns[2:4], "big"), int.from_bytes(trns[4:6], "big")) == (r, g, bl):
+                alpha = 0
+        elif color == 3:
+            k = v[0]
+            if plte is None or k * 3 + 2 >= len(plte):
+                raise ValueError("a palette index past the palette")
+            r, g, bl = plte[k * 3], plte[k * 3 + 1], plte[k * 3 + 2]
+            if trns is not None and k < len(trns):
+                alpha = trns[k]
+        elif color == 4:
+            r = g = bl = v[0]
+            alpha = v[1]
+        else:
+            r, g, bl, alpha = v[0], v[1], v[2], v[3]
+        out[i * 4:i * 4 + 4] = bytes((r, g, bl, alpha))
+    return w, h, bytes(out)
+
+
+def verify_crop_proof(doc, published=None, image=None):
+    """Tiles of a crop against an image sealed tile by tile (docs/crop-provenance.md): [(ok, line), ...]; None is a note."""
+    lines = list(verify_record_bundle(doc.get("bundle") or {}, published))
+    if any(ok is False for ok, _ in lines):
+        return lines
+    r = doc["bundle"]["record"]
+    whole = lambda n, lo=0: isinstance(n, int) and not isinstance(n, bool) and n >= lo
+    if r.get("kind") != "ai.content-tiles":
+        return lines + [(False, "crop: not an ai.content-tiles record")]
+    if not all(whole(r.get(f), 1) for f in ("image_width", "image_height", "tile_cols", "tile_rows")) or not whole(r.get("tile_size"), 8):
+        return lines + [(False, "crop: the image size or the grid is not whole numbers")]
+    t = r["tile_size"]
+    if r["tile_cols"] != r["image_width"] // t or r["tile_rows"] != r["image_height"] // t:
+        return lines + [(False, "crop: the grid does not fit the image")]
+    if not HEX64.match(str(r.get("tiles_root"))):
+        return lines + [(False, "crop: tiles_root is not SHA-256 hex")]
+    if image is None and isinstance(doc.get("crop_png_b64"), str):
+        image = base64.b64decode(doc["crop_png_b64"])
+    if image is None:
+        return lines + [(None, "crop: the cropped image itself (--image): without it no tile is checked")]
+    try:
+        w, h, rgba = read_png_rgba(image)
+    except (ValueError, Exception) as e:
+        return lines + [(False, "crop: %s" % e)]
+    c = doc.get("crop") or {}
+    ox, oy = c.get("offset_x"), c.get("offset_y")
+    if not whole(ox) or not whole(oy) or ox + w > r["image_width"] or oy + h > r["image_height"]:
+        return lines + [(False, "crop: the crop does not fit inside the sealed image at that offset")]
+    tiles = doc.get("tiles") if isinstance(doc.get("tiles"), list) else []
+    if not tiles:
+        return lines + [(False, "crop: the proof lists no tile")]
+    size, seen = r["tile_cols"] * r["tile_rows"], set()
+    for tl in tiles:
+        index = tl.get("index") if isinstance(tl, dict) else None
+        if not whole(index) or index >= size or index in seen:
+            return lines + [(False, "crop: tile %s is outside the grid, or listed twice" % index)]
+        seen.add(index)
+        x = (index % r["tile_cols"]) * t - ox
+        y = (index // r["tile_cols"]) * t - oy
+        if x < 0 or y < 0 or x + t > w or y + t > h:
+            return lines + [(False, "crop: tile %d does not lie inside the crop at that offset" % index)]
+        digest = hashlib.sha256(b"".join(rgba[((y + k) * w + x) * 4:((y + k) * w + x + t) * 4] for k in range(t))).digest()
+        proof = tl.get("proof")
+        if not isinstance(proof, list) or not verify_inclusion(index, size, leaf_hash(digest), proof, r["tiles_root"]):
+            return lines + [(False, "crop: tile %d of the crop is not the tile sealed there: the pixels differ" % index)]
+    share = int(round(len(tiles) * t * t * 100.0 / (w * h)))
+    lines.append((True, "crop: %d tile(s) of the %d by %d crop (%d%% of it) are, pixel for pixel, tiles of the %d by %d image sealed as %s, from (%d, %d)"
+                  % (len(tiles), w, h, share, r["image_width"], r["image_height"], r.get("record_id"), ox, oy)))
+    lines.append((None, "crop: the rest of the crop (its edges, cut through tiles) is not covered by the proof"))
+    lines.append((None, "crop: a resized, recompressed, recoloured or rotated image is not recognised; only a lossless crop is"))
+    return lines
+
+BLIND_OPENING_FORMAT = "riskrouter-blind-opening|1"
+
+
+def blind_commitment(origin, epoch, nonce_hex, tree_size, root_hash):
+    """Frozen (docs/blind-witnessing.md): what a blind head commits to."""
+    return sha256_hex(("riskrouter-blind-commit|1|%s|%d|%s|%d|%s" % (origin, epoch, nonce_hex, tree_size, root_hash)).encode("utf-8"))
+
+
+def blind_head_payload(origin, epoch, commitment):
+    return "riskrouter-blind-head|1|%s|%d|%s" % (origin, epoch, commitment)
+
+
+def blind_cosign_payload(witness_id, origin, epoch, commitment, cosigned_at):
+    return "riskrouter-blind-cosign|1|%s|%s|%d|%s|%s" % (witness_id, origin, epoch, commitment, cosigned_at)
+
+
+def verify_blind_opening(doc, published=None, witnesses=()):
+    """A blind head and its opening (docs/blind-witnessing.md): [(ok, line), ...]; None is a note."""
+    bh = doc.get("blind_head") if isinstance(doc, dict) else None
+    if not isinstance(bh, dict) or bh.get("format") != "riskrouter-blind-head|1" or not isinstance(bh.get("origin"), str) \
+            or not _whole_number(bh.get("epoch")) or not HEX64.match(str(bh.get("commitment"))):
+        return [(False, "blind head: malformed")]
+    if not _whole_number(doc.get("tree_size")) or not HEX64.match(str(doc.get("root_hash"))) or not HEX64.match(str(doc.get("nonce_hex"))):
+        return [(False, "opening: the size, root or nonce is malformed")]
+    lines = [_signed_line(blind_head_payload(bh["origin"], bh["epoch"], bh["commitment"]), bh.get("signature"), published, "blind head")]
+    if blind_commitment(bh["origin"], bh["epoch"], doc["nonce_hex"], doc["tree_size"], doc["root_hash"]) != bh["commitment"]:
+        return lines + [(False, "opening: the commitment does not open to this size and root")]
+    lines.append((True, "opening: epoch %d of %s commits to the head of size %d" % (bh["epoch"], bh["origin"], doc["tree_size"])))
+    cos = doc.get("cosignatures") if isinstance(doc.get("cosignatures"), list) else []
+    if not cos:
+        lines.append((None, "witnesses: the opening carries no witness cosignature of this commitment"))
+    elif not witnesses:
+        lines.append((None, "witnesses: %d cosignature(s) given, but no witness key supplied (--witness-key)" % len(cos)))
+    else:
+        names = []
+        for c in cos:
+            w = next((x for x in witnesses if x.get("witness_id") == (c or {}).get("witness_id")), None)
+            if w is None:
+                continue
+            payload = blind_cosign_payload(w["witness_id"], bh["origin"], bh["epoch"], bh["commitment"], c.get("cosigned_at"))
+            sig = c.get("cosignature") or {}
+            if (c.get("blind_head") or {}).get("commitment") != bh["commitment"] or sig.get("signed_payload") != payload \
+                    or not ecdsa_p256_verify(w["public_key"], payload.encode("utf-8"), sig.get("signature", "")):
+                lines.append((False, "witnesses: witness %s's cosignature is not of this commitment, or does not verify" % w["witness_id"]))
+                continue
+            names.append(w.get("name") or w["witness_id"])
+        lines.append((True, "witnesses: %d witness(es) you trust (%s) cosigned this commitment" % (len(names), ", ".join(names))) if names
+                     else (False, "witnesses: no witness you trust cosigned this commitment"))
+    h = doc.get("head")
+    if isinstance(h, dict):
+        if doc.get("head_signature"):
+            lines.append(_signed_line(head_payload(h), doc["head_signature"], published, "receipt head"))
+        if h.get("tree_size") == doc["tree_size"]:
+            lines.append((True, "receipt: its head is the head committed for this epoch") if h.get("root_hash") == doc["root_hash"]
+                         else (False, "receipt: its head has the epoch's size but another root: the log showed two histories"))
+        elif _whole_number(h.get("tree_size")) and 1 <= h["tree_size"] < doc["tree_size"] and verify_consistency(h["tree_size"], doc["tree_size"], h.get("root_hash"), doc["root_hash"], doc.get("consistency") or []):
+            lines.append((True, "receipt: its head is an earlier state of the head committed for this epoch"))
+        else:
+            lines.append((False, "receipt: its head is not shown to be part of the head committed for this epoch"))
+    lines.append((None, "that this epoch's head extends the previous epoch's: open both and check their consistency"))
+    return lines
+
 SCITT_LINK_FORMAT = "riskrouter-scitt-link|1"
 SCITT_LINK_BUNDLE_FORMAT = "riskrouter-scitt-link-bundle|1"
 _RELATIONS = ("derived-from", "depends-on", "attests", "supersedes", "responds-to")
@@ -2169,6 +2574,47 @@ def _es256(jwk, signing_input, sig_b64u):
                                                 signing_input.encode("ascii"), base64.b64encode(raw).decode("ascii"))
 
 
+STATUS_NAMES = {0: "valid", 1: "invalid", 2: "suspended"}
+
+
+def verify_status_list(ref, token, keys, at, max_age=86400):
+    """A credential's entry in a Token Status List (draft-ietf-oauth-status-list; docs/eudi.md). Returns (ok, status_or_reason)."""
+    import zlib as _zlib
+    if not isinstance(ref, dict) or not _whole_number(ref.get("idx")) or not isinstance(ref.get("uri"), str):
+        return False, "the credential carries no status.status_list { idx, uri }"
+    try:
+        h64, p64, s64 = str(token).split(".")
+        h, p = json.loads(_b64u_decode(h64)), json.loads(_b64u_decode(p64))
+    except ValueError:
+        return False, "the status list is not a JWS of JSON"
+    if h.get("typ") != "statuslist+jwt" or h.get("alg") != "ES256":
+        return False, "the status list is not an ES256 statuslist+jwt"
+    if not any(_es256(k, h64 + "." + p64, s64) for k in keys if not h.get("kid") or not k.get("kid") or k.get("kid") == h.get("kid")):
+        return False, "the status list's signature does not verify with a key you trust"
+    if p.get("sub") != ref["uri"]:
+        return False, "the status list is for %s, not %s" % (p.get("sub"), ref["uri"])
+    iat = p.get("iat")
+    if not isinstance(iat, int) or iat > at + 60:
+        return False, "the status list has no issue time, or one in the future"
+    if "exp" in p and at >= p["exp"]:
+        return False, "the status list has expired"
+    if "exp" not in p and at - iat > (p["ttl"] if _whole_number(p.get("ttl")) else max_age):
+        return False, "the status list is older than it may be used"
+    sl = p.get("status_list") or {}
+    bits = sl.get("bits")
+    if bits not in (1, 2, 4, 8) or not isinstance(sl.get("lst"), str):
+        return False, "status_list is not { bits: 1, 2, 4 or 8, lst }"
+    try:
+        data = _zlib.decompress(_b64u_decode(sl["lst"]))
+    except (ValueError, _zlib.error):
+        return False, "lst is not zlib-compressed bytes"
+    pos = ref["idx"] * bits
+    if pos + bits > len(data) * 8:
+        return False, "index %d is past the end of the list" % ref["idx"]
+    value = (data[pos // 8] >> (pos % 8)) & ((1 << bits) - 1)
+    return True, STATUS_NAMES.get(value, "application-specific (%d)" % value)
+
+
 def verify_sd_jwt_presentation(presentation, issuer_keys, nonce, aud, at, max_age=300, types=("dc+sd-jwt", "vc+sd-jwt")):
     """An SD-JWT presentation with key binding (RFC 9901), as the EUDI wallet makes them (docs/eudi.md).
     Returns (ok, reason_or_names)."""
@@ -2267,7 +2713,50 @@ def verify_sd_jwt_presentation(presentation, issuer_keys, nonce, aud, at, max_ag
 def _telemetry_streams(data, protocol):
     import struct
     frames, o, wrap = [], 0, 16384 if protocol == "ccsds" else 256
-    if protocol == "ccsds":
+    if protocol == "opcua":
+        # IEC 62541-6 7.1: a 3-letter type, a chunk letter and a little-endian size; OPN, MSG and CLO carry the
+        # secure channel and, after their security header, the sequence number.
+        wrap = 1 << 32
+        while o + 8 <= len(data):
+            kind, chunk = data[o:o + 3].decode("latin-1"), data[o + 3:o + 4].decode("latin-1")
+            size = struct.unpack("<I", data[o + 4:o + 8])[0]
+            if kind not in ("HEL", "ACK", "ERR", "RHE", "OPN", "MSG", "CLO") or chunk not in ("F", "C", "A") or size < 8:
+                raise ValueError("no OPC UA chunk at byte %d" % o)
+            if o + size > len(data):
+                break
+            if kind in ("OPN", "MSG", "CLO"):
+                channel = struct.unpack("<I", data[o + 8:o + 12])[0]
+                at = o + 12
+                if kind == "OPN":
+                    for _ in range(3):
+                        n = struct.unpack("<i", data[at:at + 4])[0]
+                        at += 4 + max(0, n)
+                else:
+                    at += 4
+                if at + 8 > o + size:
+                    raise ValueError("an OPC UA %s chunk at byte %d is too short for its sequence header" % (kind, o))
+                frames.append(("channel:%d" % channel, struct.unpack("<I", data[at:at + 4])[0]))
+            else:
+                frames.append(("control:%s" % kind, None))
+            o += size
+    elif protocol == "hsms":
+        # SEMI E37: no sequence numbers; counted per message type, system bytes kept as first and last.
+        wrap = None
+        names = {1: "select.req", 2: "select.rsp", 3: "deselect.req", 4: "deselect.rsp", 5: "linktest.req", 6: "linktest.rsp", 7: "reject.req", 9: "separate.req"}
+        while o + 14 <= len(data):
+            length = struct.unpack(">I", data[o:o + 4])[0]
+            if length < 10:
+                raise ValueError("no HSMS message at byte %d" % o)
+            if o + 4 + length > len(data):
+                break
+            h = o + 4
+            if data[h + 4] != 0:
+                raise ValueError("an HSMS message at byte %d is not SECS-II" % o)
+            stype = data[h + 5]
+            name = "S%dF%d" % (data[h + 2] & 0x7F, data[h + 3]) if stype == 0 else "control:%s" % names.get(stype, "stype-%d" % stype)
+            frames.append((name, struct.unpack(">I", data[h + 6:h + 10])[0]))
+            o += 4 + length
+    elif protocol == "ccsds":
         while o + 6 <= len(data):
             w0, w1, dlen = struct.unpack(">HHH", data[o:o + 6])
             if w0 >> 13:
@@ -2304,7 +2793,7 @@ def _telemetry_streams(data, protocol):
         st = streams.get(name)
         if st is None:
             streams[name] = st = {"stream": name, "frames": 0, "first_seq": seq, "last_seq": seq, "missing": 0}
-        else:
+        elif wrap and seq is not None:
             st["missing"] += (seq - st["last_seq"] - 1) % wrap
         st["frames"] += 1
         st["last_seq"] = seq
@@ -2325,6 +2814,28 @@ def verify_telemetry_segment(record, data):
         return [(False, "telemetry: the record does not describe this segment")]
     gaps = ["%s missing %d" % (x["stream"], x["missing"]) for x in streams if x["missing"]]
     return [(True, "telemetry: the segment is the one sealed: %d frame(s) in %d stream(s); %s" % (n, len(streams), "gaps when sealed: " + "; ".join(gaps) if gaps else "no gap when sealed"))]
+
+
+def verify_ring_batch(record, archived):
+    """A device ring's sealed batch against the archive seal() wrote (docs/telemetry.md, "On the device")."""
+    if not isinstance(record, dict) or record.get("kind") != "telemetry.ring-batch":
+        return [(False, "ring: not a telemetry.ring-batch record")]
+    try:
+        entries = [json.loads(l) for l in str(archived).split("\n") if l.strip()]
+        for e in entries:
+            if hashlib.sha256(base64.b64decode(e["payload_b64"])).hexdigest() != e["sha256"]:
+                return [(False, "ring: reading %s is not the one kept: its payload was changed" % e.get("seq"))]
+    except (ValueError, KeyError, TypeError):
+        return [(False, "ring: the archive is not a ring batch")]
+    if len(entries) != record.get("entries") or any(e.get("seq") != record.get("first_seq", 0) + i for i, e in enumerate(entries)):
+        return [(False, "ring: the archive does not hold the readings the record names, in order")]
+    if hashlib.sha256("".join("%d|%s\n" % (e["seq"], e["sha256"]) for e in entries).encode("utf-8")).hexdigest() != record.get("batch_digest"):
+        return [(False, "ring: the archive is not the batch sealed")]
+    out = [(True, "ring: readings %s to %s are the ones sealed (%d)" % (record.get("first_seq"), record.get("last_seq"), len(entries)))]
+    if record.get("dropped_count"):
+        out.append((True, "ring: %d reading(s) overwritten before they could be sealed, %s to %s, on the record since this batch"
+                    % (record["dropped_count"], record.get("dropped_first_seq"), record.get("dropped_last_seq"))))
+    return out
 
 
 def verify_zk_predicate(proof):
@@ -3844,9 +4355,42 @@ def main(argv):
     elif fmt == "riskrouter-eudi-check|1":
         ok, why = verify_sd_jwt_presentation(doc.get("presentation"), doc.get("issuer_keys") or [], doc.get("nonce"), doc.get("aud"), int(doc.get("at") or 0))
         report(ok, "eudi: the presentation verifies, key-bound; disclosed: %s" % ", ".join(why) if ok else "eudi: " + why)
+        sl = doc.get("status_list")
+        if ok and isinstance(sl, dict):
+            issuer_payload = json.loads(_b64u_decode(str(doc.get("presentation")).split("~")[0].split(".")[1]))
+            ref = (issuer_payload.get("status") or {}).get("status_list")
+            good, status = verify_status_list(ref, sl.get("token"), sl.get("keys") or doc.get("issuer_keys") or [], int(doc.get("at") or 0), int(sl.get("max_age") or 86400))
+            report(good and status == "valid", "eudi status: %s" % status if good else "eudi status: " + status)
+    elif fmt == "riskrouter-ring-batch-check|1":
+        for ok, line in verify_ring_batch(doc.get("record") or {}, doc.get("archive") or ""):
+            report(ok, line)
     elif fmt == "riskrouter-telemetry-check|1":
         for ok, line in verify_telemetry_segment(doc.get("record") or {}, base64.b64decode(doc.get("segment_b64", ""))):
             report(ok, line)
+    elif fmt == BLIND_OPENING_FORMAT:
+        trusted = [_load(f) for f in _args(argv, "--witness-key")]
+        for ok, line in verify_blind_opening(doc, published, trusted):
+            if ok is None:
+                print("NOTE  " + line)
+            else:
+                report(ok, line)
+    elif fmt == CROP_PROOF_FORMAT:
+        img = _arg(argv, "--image")
+        for ok, line in verify_crop_proof(doc, published, open(img, "rb").read() if img else None):
+            if ok is None:
+                print("NOTE  " + line)
+            else:
+                report(ok, line)
+    elif fmt == HISTORY_FORMAT:
+        journal = _arg(argv, "--journal")
+        links = history_links_from_journal(open(journal, "r", encoding="utf-8").read(), (doc.get("chain") or {}).get("chain_tag")) if journal else None
+        vk = _arg(argv, "--vkey")
+        wv = _args(argv, "--witness-vkey")
+        for ok, line in verify_history_receipt(doc, published, links, _vkey(vk) if vk else None, [_vkey(v) for v in wv] if vk else None):
+            if ok is None:
+                print("NOTE  " + line)
+            else:
+                report(ok, line)
     elif fmt == RESTORE_DRILL_FORMAT:
         for ok, line in verify_drill_receipt(doc, published):
             if ok is None:
@@ -3954,11 +4498,13 @@ def main(argv):
         for ok, line in verify_record_bundle(doc, published):
             report(ok, line)
     elif fmt in ("riskrouter-disclosure-bundle|1", "riskrouter-evidence-chain|v1", "riskrouter-completeness-bundle|1",
-                 "riskrouter-spot-check-bundle|1", "riskrouter-coseal|1"):
+                 "riskrouter-spot-check-bundle|1", "riskrouter-coseal|1", "riskrouter-blind-completeness|1", "riskrouter-usage-report|1"):
         check = {"riskrouter-disclosure-bundle|1": verify_disclosure,
                  "riskrouter-evidence-chain|v1": lambda d, p: verify_chain_statement(d, p)[0],
                  "riskrouter-completeness-bundle|1": check_completeness,
                  "riskrouter-spot-check-bundle|1": check_spot_check,
+                 "riskrouter-blind-completeness|1": check_blind_completeness,
+                 "riskrouter-usage-report|1": check_usage_report,
                  "riskrouter-coseal|1": verify_coseal}[fmt]
         for ok, line in check(doc, published):
             if ok is None:

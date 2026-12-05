@@ -34,8 +34,16 @@
  * size with another root, or a larger head the log cannot prove consistent with the smaller, is a split view and
  * raises the same alarm, with both log-signed heads as evidence. A peer whose cosignature or head does not verify is
  * ignored, never believed: a peer cannot frame a log with a head the log did not sign.
+ *
+ * Blind logs (docs/blind-witnessing.md). A log configured with "blind": true is witnessed by its blind heads alone:
+ * for each epoch, a commitment to its head that shows nothing of its size, root or timing, signed by the log. The
+ * witness checks the log's signature, keeps each epoch's commitment (never overwritten), cosigns it
+ * (riskrouter-blind-cosign|1|witness_id|origin|epoch|commitment|cosigned_at) and publishes the cosignature at
+ * blind/<log>/latest.json and blind/<log>/epoch-<n>.json. Gossip compares commitments epoch by epoch: two different
+ * commitments for one epoch, both signed by the log, raise the alarm. Peers learn only epochs and commitments. What a
+ * witness cannot check blind is that each epoch's head extends the last: whoever is given the openings checks that.
  */
-import { verifyConsistency, headPayload } from '../tools/merkle.mjs';
+import { verifyConsistency, headPayload, blindHeadPayload, blindCosignPayload, BLIND_HEAD_FORMAT } from '../tools/merkle.mjs';
 
 export const COSIGNATURE_FORMAT = 'riskrouter-evidence-cosignature|v2';
 export const LOG_ID = /^[a-z0-9][a-z0-9-]{1,39}$/;
@@ -227,6 +235,92 @@ export async function witnessLog({ log, fetchImpl, store, signer, now = () => ne
   return { log: log.id, status: 'cosigned', tree_size: head.tree_size, checked };
 }
 
+/** The log's signature on a blind head, with one of its pinned keys. */
+async function verifyBlindHead(bh, keys) {
+  if (bh?.format !== BLIND_HEAD_FORMAT || typeof bh.origin !== 'string' || !Number.isSafeInteger(bh.epoch) || bh.epoch < 1 || !/^[0-9a-f]{64}$/.test(String(bh.commitment))) {
+    return { ok: false, reason: 'not a blind head' };
+  }
+  const payload = blindHeadPayload(bh);
+  if (bh.signature?.signed_payload && bh.signature.signed_payload !== payload) return { ok: false, reason: 'the signature covers different content than the blind head claims' };
+  const key = keys.find((k) => k.key_id === bh.signature?.key_id) || (keys.length === 1 && !keys[0].key_id ? keys[0] : null);
+  if (!key) return { ok: false, reason: `signed with key ${bh.signature?.key_id || '(unnamed)'}, which is not a key this witness holds for the log` };
+  return await verifyP256(key.public_key, payload, bh.signature?.signature) ? { ok: true } : { ok: false, reason: 'the blind head signature does not verify with the log\'s key' };
+}
+
+/** One blind log, one round: the commitment for the latest epoch, checked, kept and cosigned. */
+export async function witnessBlind({ log, fetchImpl, store, signer, now = () => new Date() }) {
+  if (await store.get(`alarms/${log.id}.json`)) return { log: log.id, status: 'halted', reason: 'an alarm stands for this log; this witness no longer co-signs it' };
+  let bh;
+  try {
+    const r = await fetchImpl(log.api.replace(/\/+$/, '') + '/api/v2/evidence/blind-head', { headers: { Accept: 'application/json' } });
+    if (!r.ok) throw new Error(`/api/v2/evidence/blind-head answered ${r.status}`);
+    const body = await r.json();
+    bh = { format: body.format, origin: body.origin, epoch: body.epoch, commitment: body.commitment, signature: body.signature };
+  } catch (e) { return { log: log.id, status: 'refused', reason: `the blind head could not be read (${e.message})` }; }
+  const sig = await verifyBlindHead(bh, log.keys);
+  if (!sig.ok) return { log: log.id, status: 'refused', reason: sig.reason };
+  const state = await store.get(`state/${log.id}.json`);
+  if (state?.origin && state.origin !== bh.origin) return { log: log.id, status: 'refused', reason: `the log now names origin ${bh.origin}, not ${state.origin}` };
+  const kept = await store.get(`blind/${log.id}/epoch-${bh.epoch}.json`);
+  if (kept && kept.blind_head.commitment !== bh.commitment) {
+    await raiseAlarm(store, log.id, now, `two commitments signed for epoch ${bh.epoch}: the log equivocated`, { kept: kept.blind_head, now: bh });
+    return { log: log.id, status: 'alarm', reason: `two commitments signed for epoch ${bh.epoch}` };
+  }
+  if (kept) return { log: log.id, status: 'cosigned', epoch: bh.epoch, checked: 'the same commitment as this witness kept for this epoch' };
+  if (state?.epoch && bh.epoch < state.epoch) return { log: log.id, status: 'refused', reason: `epoch ${bh.epoch} is older than epoch ${state.epoch}, which this witness saw` };
+  const cosigned_at = now().toISOString();
+  const payload = blindCosignPayload({ witness_id: signer.witness_id, origin: bh.origin, epoch: bh.epoch, commitment: bh.commitment, cosigned_at });
+  const doc = {
+    format: 'riskrouter-blind-cosignature|1', witness_id: signer.witness_id, witness_name: signer.name || null,
+    log: { id: log.id, api: log.api }, blind_head: bh, cosigned_at,
+    cosignature: { algorithm: 'ECDSA_P256_SHA256', signed_payload: payload, signature: await signer.sign(payload) },
+    checked: 'the log signed this commitment; this witness cannot see the head behind it, and keeps it so a second commitment for this epoch is caught'
+  };
+  await store.put(`blind/${log.id}/epoch-${bh.epoch}.json`, doc);
+  await store.put(`blind/${log.id}/latest.json`, doc);
+  await store.put(`state/${log.id}.json`, { origin: bh.origin, epoch: bh.epoch, seen_at: cosigned_at, blind: true });
+  return { log: log.id, status: 'cosigned', epoch: bh.epoch, checked: 'blind: commitment kept and cosigned' };
+}
+
+/** A peer's blind cosignature, checked: its signature with its key, and the log's on the blind head. */
+async function peerBlind(peer, log, path, fetchImpl) {
+  const r = await fetchImpl(`${peer.url.replace(/\/+$/, '')}/blind/${log.id}/${path}.json`, { headers: { Accept: 'application/json' } });
+  if (r.status === 404) return { status: 'not-following' };
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const doc = await r.json();
+  const bh = doc?.blind_head;
+  const payload = bh ? blindCosignPayload({ witness_id: peer.witness_id, origin: bh.origin, epoch: bh.epoch, commitment: bh.commitment, cosigned_at: doc.cosigned_at }) : null;
+  if (doc?.format !== 'riskrouter-blind-cosignature|1' || doc.witness_id !== peer.witness_id || doc.cosignature?.signed_payload !== payload ||
+    !await verifyP256(peer.public_key, payload, doc.cosignature?.signature)) return { status: 'ignored', reason: 'its cosignature does not verify with its key' };
+  const sig = await verifyBlindHead(bh, log.keys);
+  if (!sig.ok) return { status: 'ignored', reason: `the blind head it cosigned is not the log's (${sig.reason})` };
+  return { status: 'ok', doc };
+}
+
+/** Compare kept commitments with a peer's, epoch by epoch: the peer's latest, and the peer's for this witness's latest. */
+async function blindGossip(peer, log, fetchImpl, store, now) {
+  const view = { witness_id: peer.witness_id, url: peer.url.replace(/\/+$/, '') };
+  const mine = await store.get(`blind/${log.id}/latest.json`);
+  if (!mine) return null;
+  const compared = [];
+  for (const path of ['latest', `epoch-${mine.blind_head.epoch}`]) {
+    let got;
+    try { got = await peerBlind(peer, log, path, fetchImpl); } catch (e) { return { ...view, status: 'unreachable', reason: String(e.message).slice(0, 120) }; }
+    if (got.status === 'not-following') continue;
+    if (got.status !== 'ok') return { ...view, ...got };
+    const theirs = got.doc.blind_head;
+    const kept = await store.get(`blind/${log.id}/epoch-${theirs.epoch}.json`);
+    if (!kept) continue;
+    if (kept.blind_head.commitment !== theirs.commitment) {
+      const reason = `split view: the log signed two commitments for epoch ${theirs.epoch}, one seen by this witness, one by witness ${peer.witness_id}`;
+      await raiseAlarm(store, log.id, now, reason, { this_witness: kept, peer: got.doc });
+      return { ...view, status: 'alarm', reason, epoch: theirs.epoch };
+    }
+    compared.push(theirs.epoch);
+  }
+  return compared.length ? { ...view, status: 'agrees', epochs: [...new Set(compared)] } : { ...view, status: 'no-common-epoch' };
+}
+
 function checkPeer(peer) {
   let url;
   try { url = new URL(peer?.url); } catch { return 'a peer needs a url'; }
@@ -251,6 +345,14 @@ export async function gossip({ peers = [], logs, fetchImpl, store, now = () => n
   for (const log of logs) {
     const state = await store.get(`state/${log.id}.json`);
     if (!state || await store.get(`alarms/${log.id}.json`)) continue;
+    if (log.blind) {
+      const views = [];
+      for (const peer of usable) { const v = await blindGossip(peer, log, fetchImpl, store, now); if (v) views.push(v); }
+      const mine = await store.get(`blind/${log.id}/latest.json`);
+      await store.put(`gossip/${log.id}.json`, { log: log.id, round_at: now().toISOString(), blind: true, this_witness: mine ? { epoch: mine.blind_head.epoch, commitment: mine.blind_head.commitment } : null, peers: views });
+      for (const v of views) results.push({ log: log.id, status: v.status === 'alarm' ? 'alarm' : `gossip-${v.status}`, peer: v.witness_id, ...(v.reason ? { reason: v.reason } : {}) });
+      continue;
+    }
     const mine = state.head;
     const views = [];
     for (const peer of usable) {
@@ -306,7 +408,7 @@ export async function runWitness({ configured = [], registryUrl = null, peers = 
   const { logs, results } = await resolveLogs({ configured, registryUrl, fetchImpl, store, now });
   for (const log of logs) {
     try {
-      results.push(await witnessLog({ log, fetchImpl, store, signer, now }));
+      results.push(await (log.blind ? witnessBlind : witnessLog)({ log, fetchImpl, store, signer, now }));
     } catch (e) {
       results.push({ log: log.id, status: 'refused', reason: String(e?.message || e).slice(0, 200) });
     }
@@ -340,9 +442,14 @@ export async function serveRequest(request, { store, published }) {
       format: 'riskrouter-witness|1',
       witness: published || null,
       last_round: logs || null,
-      paths: ['/public-key.json', '/logs.json', '/cosignatures/<log>/latest.json', '/alarms/<log>.json', '/gossip/<log>.json'],
+      paths: ['/public-key.json', '/logs.json', '/cosignatures/<log>/latest.json', '/blind/<log>/latest.json', '/blind/<log>/epoch-<n>.json', '/alarms/<log>.json', '/gossip/<log>.json'],
       about: 'An independent witness of append-only evidence logs. It co-signs a log\'s head only after checking it is consistent with every head it saw before. https://riskrouter.eu/witnesses'
     });
+  }
+  const b = pathname.match(/^\/(blind\/([a-z0-9-]+)\/(latest|epoch-[1-9][0-9]{0,15}))\.json$/);
+  if (b && LOG_ID.test(b[2])) {
+    const doc = await store.get(`${b[1]}.json`);
+    return doc ? json(200, doc) : json(404, { error: 'no blind cosignature of that log for that epoch' });
   }
   const m = pathname.match(/^\/(cosignatures\/([a-z0-9-]+)\/latest|alarms\/([a-z0-9-]+)|gossip\/([a-z0-9-]+))\.json$/);
   if (m && LOG_ID.test(m[2] || m[3] || m[4])) {
