@@ -1,0 +1,19 @@
+{
+  "ok": true,
+  "attestation": {
+    "as_of": "2026-12-12T23:07:33Z",
+    "entries": 68,
+    "genesis": "0000000000000000000000000000000000000000000000000000000000000000",
+    "algorithm": "sha256",
+    "canonical": "sha256( chain_index|id|created_at(YYYY-MM-DDTHH:MM:SS.ffffffZ)|vertical|components(key=bool sorted by key, comma separated)|premium(0.00)|status|matrix_version|distributor_id|prev_hash )",
+    "head_hash": "ef3f9e3ef2313e2f1ec6c0d94a4ee79858171e30e129c9fd188dc08cb2ed037f"
+  },
+  "signature": {
+    "algorithm": "ECDSA_P256_SHA256",
+    "key_id": "dd4b4b394c95586a",
+    "signed_payload": "riskrouter-ledger-attestation|v1|2026-12-12T23:07:33Z|68|ef3f9e3ef2313e2f1ec6c0d94a4ee79858171e30e129c9fd188dc08cb2ed037f",
+    "signature": "tUH73FxzXGPqnrBQI59EL+CMGVLmTUW57c/9jOgmrUpHmIAL+3YIKL/luEgO09uUrl0LpsVAscAD0s68vTqDBA=="
+  },
+  "how_to_verify": "Save this whole response. Re-read later: every entry up to that point must still produce head_hash, and the signature proves we published it. See /verify.",
+  "generated_at": "2026-12-12T23:07:33.840Z"
+}
